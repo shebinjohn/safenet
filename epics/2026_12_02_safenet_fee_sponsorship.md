@@ -62,8 +62,9 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 | Shared or per-user? | One pool shared by all of a provider's users. Users joining or leaving need no on-chain change. |
 | Counting checks | Not on-chain. An account holds an amount, and checks left is the balance divided by the current fee. |
 | Fee changes | Read live from `SentinelOracle.fee()`, which Safenet governance changes behind its delay. The sponsor has no fee setting of its own. |
-| Who may send a sponsored proposal? | For a provider pool, only the relayers its funder names. For a Safe account, the Safe itself plus, by default, the council's relayers, or the funder's own list. |
-| Where relayers come from | Named at deployment (active at once), or added later by the Safenet Proposer Council (active after a delay). Funders can also name their own relayers for their own accounts. |
+| Who may send a sponsored proposal? | For a provider pool, only relayers its funder names that are also on the council's list. For a Safe account, the Safe itself plus, by default, the council's relayers, or the funder's own list. |
+| Where relayers come from | Named at deployment (active at once), or added later by the Safenet Proposer Council (active after a delay). A Safe account's funder may also name relayers the council has not approved, for the Safes that account lists. |
+| Refunds | The oracle refunds the sponsor contract. The sponsor records which account paid for each request id, and `settle` credits each refund back to that account. |
 | Contract owner | The Safenet Proposer Council, set once at deployment. Its only power is the relayer list. |
 | Chain scope | A Safe account covers its listed addresses on every chain. |
 | Out of scope | Subscription pricing, per-user quotas and expiry, relayer payment, and gas. |
@@ -103,11 +104,11 @@ mapping(uint256 id => mapping(address safe => bool)) covers;          // LISTED_
 mapping(uint256 id => mapping(address relayer => bool)) ownRelayers;
 ```
 
-A provider pool is an `ANY_SAFE` account and must use `OWN_ONLY`. It pays for any Safe, so the contract cannot tell which Safes its funder means to cover. Only relayers the funder names may spend it, and a Safe cannot spend it on itself. A Safe account is a `LISTED_SAFES` account in any of the three modes.
+A provider pool is an `ANY_SAFE` account and must use `OWN_ONLY`. It pays for any Safe, so the contract cannot tell which Safes its funder means to cover. A relayer may only spend it if the funder named it and it is active on the council's list, and a Safe cannot spend it on itself. A Safe account is a `LISTED_SAFES` account in any of the three modes, and its funder may name any relayer, approved or not, because the account only pays for the Safes it lists.
 
 **Funder functions.** Each only touches the caller's own accounts. The council has no access to any of them.
 
-- `open(scope, mode, safes, relayers, maxFee, maxPerDay, amount)` creates an account owned by `msg.sender`.
+- `open(scope, mode, safes, relayers, maxFee, maxPerDay, amount)` creates an account owned by `msg.sender`, after the checks in [Opening an account](#opening-an-account).
 - `deposit(id, amount)` adds USDC.e. Anyone may deposit into any account, which covers top-ups and gifts.
 - `withdraw(id, amount, to)` returns unspent USDC.e to the funder at any time. Fees for checks still in flight come back later through `settle`.
 - `setSafes(id, safes, covered)` changes a Safe account's list.
@@ -115,6 +116,34 @@ A provider pool is an `ANY_SAFE` account and must use `OWN_ONLY`. It pays for an
 - `setLimits(id, maxFee, maxPerDay)` sets the optional caps.
 
 A Safe account covers its listed addresses on every chain. Safe proxy addresses come from `CREATE2` over the factory, the singleton, and the setup call, so the same address on two chains normally means the same Safe set up by the same owners.
+
+### Opening an account
+
+Every new account, and every later change to its Safes or relayers, passes these checks, so a setup mistake reverts instead of losing money:
+
+| Check | Safe account | Provider pool |
+| --- | --- | --- |
+| Funder | The caller | The caller |
+| Safe addresses | At least one, none zero | None: a pool covers any Safe |
+| Relayer mode | Any of the three | `OWN_ONLY` |
+| Named relayers | At least one for an own-list mode, none zero | At least one, none zero |
+| Named relayers on the council's list | Not required | Required, active or scheduled, and checked again on every `propose` |
+| `maxFee`, if set | At least today's `ORACLE.fee()`, or the account could never pay | Same |
+| List sizes per call | Capped (for example 50) to bound gas | Same |
+| First deposit | Optional, after approving USDC.e to the sponsor | Same |
+| Events | `Opened` lists every Safe and relayer, so relayers can find the account | Same |
+
+Some things the contract cannot check, so funders settle them first: that a relayer address really belongs to the service they mean (take it from the relayer's own published source), that the relayer has agreed to serve them, and that the setup works (`canPay(id, tx, relayer)` before the first real transaction).
+
+### Naming a relayer that is also a council relayer
+
+A Safe account's funder may name Rhinestone, even though Rhinestone is also on the council's list and serves the Safe Labs pool. For example, Alice opens a Safe account for her Safe, chooses `OWN_ONLY`, and names Rhinestone:
+
+- Rhinestone can spend Alice's account, and only for her Safe. It gains no access to any other account.
+- Naming Rhinestone does not oblige it to serve Alice. That is between Alice and Rhinestone.
+- If Alice is also a Pro user, two accounts can pay for her Safe. Rhinestone names one of them in each request. The duplicate check means the same transaction is never paid twice, and the `Sponsored` event records which account paid.
+- If the council removes Rhinestone, every pool refuses it from the next block. Alice's account keeps accepting it until she removes it herself (see [Points to confirm](#points-to-confirm)).
+- If Alice removes Rhinestone, her account refuses it from the next block. Checks already in flight still settle back to her account.
 
 ### Fee changes
 
@@ -125,8 +154,9 @@ The sponsor stores no fee. At every check it reads `ORACLE.fee()`, which Safenet
 | Who sends the request | Safe account, `COUNCIL` | Safe account, `OWN_AND_COUNCIL` | Safe account, `OWN_ONLY` | Provider pool |
 | --- | --- | --- | --- | --- |
 | The Safe itself, from Gnosis Chain | Yes | Yes | Yes | No |
-| A relayer on the council's list | Yes | Yes | No | No |
-| A relayer the funder named | No | Yes | Yes | Yes |
+| A council relayer the funder did not name | Yes | Yes | No | No |
+| A relayer the funder named that is on the council's list | Yes | Yes | Yes | Yes |
+| A relayer the funder named that is not on the council's list | No | Yes | Yes | No |
 | Anyone else | No | No | No | No |
 
 Restricting callers answers the main risk of open proposing. Nothing on Gnosis Chain can check that a Safe's owners on another chain wanted a given transaction. If anyone could propose, anyone could invent junk transactions for a funded Safe for a fraction of a cent of gas each, and each would cost the account the full fee. Sentinels are paid from that fee, so a sentinel operator would profit from it. Relayers are expected to propose only transactions their funder or the Safe's owners asked for.
@@ -138,7 +168,7 @@ Restricting callers answers the main risk of open proposing. Nothing on Gnosis C
 - `removeRelayer(relayer)` is council-only and takes effect immediately.
 - `isRelayer(relayer)` and `relayerActiveAt(relayer)` are public views, and every change emits an event.
 
-The delay exists because an active council relayer can spend every Safe account on a council mode, within each account's caps. Funders who disagree with a new relayer have time to switch to their own list, or to withdraw. Provider pools are unaffected, because they only accept relayers their funder named. Removal is immediate so that a compromised relayer can be cut off at once. A funder may also name a relayer the council has not approved, because only that funder's account is exposed to it. Mirroring `SentinelMap` rather than reusing it avoids `Sentinel`-named events in the sponsor's ABI, and leaves the audited `SentinelOracle` code untouched.
+The delay exists because an active council relayer can spend every Safe account on a council mode, within each account's caps. Funders who disagree with a new relayer have time to switch to their own list, or to withdraw. A provider pool only starts using a new relayer if its funder names it. Removal is immediate so that a compromised relayer can be cut off at once: every pool refuses it from the next block. A Safe account's funder may also name a relayer the council has not approved, because only that account, and only the Safes it lists, are exposed to it. Mirroring `SentinelMap` rather than reusing it avoids `Sentinel`-named events in the sponsor's ABI, and leaves the audited `SentinelOracle` code untouched.
 
 ### The propose path
 
@@ -162,7 +192,14 @@ The sponsor always passes empty `oracleData`. `SentinelOracle` ignores it, and t
 
 ### Settling refunds
 
-Refunds are pushed by the oracle with no callback, so the contract cannot react to them. Instead, `settle(bytes32[] requestIds)` is permissionless and idempotent. For each final request it reads `ORACLE.getRequest`. If the request was refunded by the rule above, it credits `fee` back to the account that paid. It then deletes the record. A request that is still `PENDING` or `FROZEN` is skipped, not reverted, so relayers can batch settlement with their next proposals without pre-filtering. Accounting uses the internal ledger only, never `balanceOf(this)`.
+From the oracle's side, every sponsored check was proposed by one address, the sponsor contract, so every refund goes to the contract and the oracle never knows which account paid. The sponsor keeps that link itself. In `propose` it records `inFlight[requestId] = (accountId, fee)`, and the request id is the same value `Consensus` signs and `SentinelOracle` uses as its key.
+
+Refunds are pushed by the oracle with no callback, so the contract cannot react to them. Instead, `settle(bytes32[] requestIds)` is permissionless and idempotent. For each final request it reads `ORACLE.getRequest`. If the request was refunded by the rule above, it credits `fee` back to the account recorded for that request id, whether a provider pool or a Safe account. It then deletes the record. Two properties make this safe:
+
+- **The outcome proves the refund.** Each refunding path (`finalize`, `resolveDispute`, `timeoutArbitration`, `markOutOfScope`) sends the refund in the same transaction that sets the final state, so a refunded state means the money has arrived.
+- **The refund is the full fee recorded.** The oracle refunds the request's stored fee (for `resolveDispute`, read before the DAO cut is applied), which is the fee the sponsor paid and recorded.
+
+Between the refund and `settle`, the money is still counted as in flight, so `sweep` cannot take it. Indexers can join the sponsor's `Sponsored` event with the oracle's `NewRequest`, `RequestTimedOut`, `DisputeResolved`, `ArbitrationTimedOut` and `DisputeOutOfScope` events on the request id. A request that is still `PENDING` or `FROZEN` is skipped, not reverted, so relayers can batch settlement with their next proposals without pre-filtering. Accounting uses the internal ledger only, never `balanceOf(this)`.
 
 ### Safenet Proposer Council
 
@@ -187,7 +224,9 @@ The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus`
 | --- | --- |
 | A stranger drains an account with junk transactions | Only callers in the access table can spend an account. |
 | A Safe spends a provider pool on itself | Provider pools accept only relayers their funder named, never the Safe. |
-| A council relayer spends a provider pool | Provider pools ignore the council's list. |
+| A council relayer spends a provider pool | A pool only accepts relayers its funder named. |
+| A pool names an unvetted relayer | A pool's relayers must also be on the council's list, at opening and on every `propose`. |
+| A refund is credited to the wrong account | Each refund is matched to the account recorded under its request id at `propose`. |
 | A council relayer goes rogue or is compromised | The council removes it immediately. Daily caps limit the damage to Safe accounts on a council mode until then. |
 | A funder's own relayer goes rogue | Only that funder's accounts are exposed. The funder removes it immediately, and daily caps limit the damage until then. |
 | The council approves a malicious relayer | It only becomes active after `RELAYER_DELAY`, so funders can switch or withdraw first. The council cannot touch funds. |
@@ -207,13 +246,14 @@ The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus`
 
 Each phase is one PR. Solidity code targets 100% test coverage, per the repository guidelines, and follows the library-with-struct-`T` pattern (`FROSTParticipantMap`). Tests run against the real `Consensus` (with `MockCoordinator`) and the real `SentinelOracle`. The proof-of-concept test is the starting point.
 
-1. **Accounts and the council's relayer list.** `RelayerMap`, `initialRelayers`, council-only `addRelayer`/`removeRelayer` with the activation delay, both account kinds and all three relayer modes, `open`, `deposit`, `withdraw`, `setSafes`, `setRelayers`, `setLimits`, `propose`, duplicate checks, exact approval, the post-call sponsor assertion, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table, every row of the access table, a provider pool shared across many Safes, a Safe proposing for itself, the daily cap, a duplicate and a legitimate retry, a fee rise and a fall becoming due mid-flight, and `maxFee`.
+1. **Accounts and the council's relayer list.** `RelayerMap`, `initialRelayers`, council-only `addRelayer`/`removeRelayer` with the activation delay, both account kinds and all three relayer modes, `open`, `deposit`, `withdraw`, `setSafes`, `setRelayers`, `setLimits`, `propose`, duplicate checks, exact approval, the post-call sponsor assertion, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer, including every opening check and a Safe account that names Rhinestone: every row of the refund table, every row of the access table, a provider pool shared across many Safes, a Safe proposing for itself, the daily cap, a duplicate and a legitimate retry, a fee rise and a fall becoming due mid-flight, and `maxFee`.
 2. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the council, the delay, and the initial relayers, the Gnosis Chain address in `docs/configuration.md`, and a sponsored path in `examples/attest-safe-tx.ts` that finds a paying account, sends `propose`, and batches `settle`.
 3. **Explorer and docs.** Show which account paid for each proposal and which relayer sent it, using the `Sponsored` event, and add a `docs/fee-sponsorship.md` page for Safe owners, providers, relayers, and the council.
 4. **Certora rules and audit**, then remove this epic. Rules to prove:
    - only a caller allowed by the access table can cause a debit;
    - no account is debited beyond its balance, or by more than the oracle's fee;
-   - a refunded fee is credited at most once;
+   - a refunded fee is credited at most once, and only to the account that paid it;
+   - a provider pool is only ever spent by a relayer its funder named that is active on the council's list;
    - only an account's funder can withdraw from it or change it;
    - the council can never move funds;
    - `sweep` never takes owed funds.
@@ -222,6 +262,5 @@ Each phase is one PR. Solidity code targets 100% test coverage, per the reposito
 
 ## Points to confirm
 
-1. **No second fee setting in the sponsor.** It reads the oracle's fee, which already changes behind a delay.
-2. **A provider pool only accepts the relayers its funder names.** The council's list alone is not enough to spend a pool, and a Safe cannot spend a pool on itself.
-3. **A funder may name a relayer the council has not approved.** That only exposes the funder's own account. Rhinestone can be on the council's list and named by Safe Labs at the same time.
+1. **Should a council removal also stop Safe accounts that named the relayer?** Today it stops every pool at once, but a Safe account that named the relayer keeps accepting it until its funder removes it. Recommendation: give the council a block that refuses an address everywhere. That power can only refuse spending, never move funds.
+2. **Who chooses the account when two could pay?** If a Pro user also named Rhinestone on their own Safe account, Rhinestone names the account in each request, and the `Sponsored` event records which one paid. Recommendation: leave the choice to Rhinestone and Safe Labs, and audit it from the events.
