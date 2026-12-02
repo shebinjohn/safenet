@@ -2,6 +2,8 @@
 
 Component: a new periphery contract under `contracts/src/periphery/` (`SafenetFeeSponsor.sol` plus its libraries), relayer tooling in `examples/`, and explorer support. **No change to `Consensus`, `SentinelOracle`, `FROSTCoordinator`, `SafenetGuard`, the validator, or the sentinel.**
 
+Visual explainer: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
+
 ---
 
 ## Overview
@@ -16,12 +18,12 @@ IOracle(oracle).postRequest(message, msg.sender, oracleData);
 FEE_TOKEN.safeTransferFrom(sponsor, address(this), currentFee);
 ```
 
-So today a proposer must hold USDC.e on Gnosis Chain, approve the oracle, and pay xDAI gas for every transaction of every Safe on every chain. This epic removes that friction with two payment models, both paid in USDC.e on Gnosis Chain and both keyed by the Safe's address:
+So today a proposer must hold USDC.e on Gnosis Chain, approve the oracle, and pay xDAI gas for every transaction of every Safe on every chain. This epic moves that cost into a prepaid **credit account** that someone funds in USDC.e for one or more Safe addresses. Two ways of funding it use the same account:
 
-- **Pay as you go (PAYG):** anyone, usually the Safe's own owners, deposits USDC.e for a Safe address. Each proposal for that Safe is debited the actual fee.
-- **Subscription:** a provider (Safe Labs, a third-party wallet, or anyone else) publishes plans. A subscriber buys a plan for a Safe address and gets a number of proposals until an expiry date. Part of every purchase stays locked in the contract to pay for those proposals, so a provider cannot spend money its subscribers are owed.
+- **Subscription:** a provider prepays a number of checks for its customers' Safes. For example, Safe Labs sells Safe Pro in Safe{Wallet}, and each plan includes _n_ Safenet checks. Safe Labs deposits exactly _n_ × 0.40 USDC.e (100 USDC.e for 250 checks) and takes no cut in this contract. How long a subscription lasts, and what happens when it ends, is up to the provider and outside this project.
+- **Pay as you go (PAYG):** a Safe's owners deposit USDC.e for their own Safe, with no check limit. Each check is debited the actual fee.
 
-**Who may propose.** A sponsored proposal can be sent by the Safe itself, or by a relayer. By default, the accepted relayers are the ones approved by the Safenet Proposer Council, which owns the contract. A funder can opt in to its own relayer list instead. A proposal is paid as long as the transaction's `safe` has a PAYG deposit or a subscription that covers it. The relayer only pays Gnosis Chain gas, and reimbursing that gas is out of scope.
+**Who may propose.** A sponsored proposal can be sent by the Safe itself, or by a relayer the account accepts. By default an account accepts the relayers approved by the Safenet Proposer Council, which owns the contract. A funder can opt in to its own relayer list instead. In the Safe Pro example, Safe Labs sets its accounts to accept only Rhinestone, which relays Safe Pro transactions and starts their checks. Safe Labs pays Rhinestone for relaying outside this contract, and Rhinestone pays its own Gnosis Chain gas.
 
 ### The core protocol already supports this
 
@@ -54,14 +56,16 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 
 | Question | Decision |
 | --- | --- |
-| Who sells subscriptions? | Anyone. Safe Labs, third parties, and users for their own Safes all use the same permissionless provider role. |
-| How are subscriptions paid? | USDC.e on Gnosis Chain, the oracle's fee token. Every subscription is bought on-chain. There is no free tier and no direct grant. |
-| What is the quota unit? | The Safe address. A Safe can hold a proposal count (subscription) and a deposited amount (PAYG). |
+| Who funds checks? | Anyone. Safe Labs, other wallets, and Safe owners all open the same kind of credit account. |
+| How are checks paid? | USDC.e on Gnosis Chain, the oracle's fee token. |
+| What does a subscription hold? | A number of checks and exactly the USDC.e to pay for them at today's fee. No margin, no plans, no expiry. |
+| What does PAYG hold? | A USDC.e balance with no check limit. |
+| What is the quota unit? | The Safe address. An account lists the Safe addresses it pays for. |
 | Who may send a sponsored proposal? | The Safe itself, plus by default any relayer approved by the Safenet Proposer Council. A funder can opt in to its own relayers, with or without the council's. |
 | Contract owner? | The Safenet Proposer Council, set once at deployment. Its only power is managing the default relayer list. |
-| Chain scope of an entitlement | A Safe address on every chain. A per-entitlement chain allowlist is added only if a funder needs it. |
+| Chain scope | An account covers its Safe addresses on every chain. |
 | Owner-signature gate | Dropped. Relayers are trusted, funders can limit themselves to relayers they trust, and the gate could not verify passkey or other contract owners. |
-| Relayer gas reimbursement? | Out of scope. |
+| Relayer payment and gas | Out of scope. |
 
 ---
 
@@ -77,91 +81,51 @@ Three alternatives were considered and rejected:
 | **A wrapping "paying oracle"** that forwards to `SentinelOracle` | Changes the `oracle` field of the attested message, so every validator's `oracles` allowlist, every sentinel's `oracle` config, and every guard trailer would have to follow it. |
 | **`Consensus.proposeTransactionFor(sponsor, ...)`** | Lets anyone spend a third party's standing approval to the oracle. It needs its own authorisation scheme inside audited core code, which a periphery contract can provide without touching it. |
 
-### Entitlements are keyed by Safe address
+### The credit account
 
-Two kinds of entitlement exist, each held per Safe address and per funder. Keeping funders apart means no funder can spend or withdraw another funder's money, and gifting a deposit or a subscription never interferes with someone else's.
+A subscription and PAYG are one data structure. The only difference is whether the account limits the number of checks.
 
 ```solidity
-// PAYG: one pot per (safe, depositor). The depositor is whoever called `deposit`.
-struct Deposit {
-    uint128 balance;    // USDC.e reserved for this Safe
-    uint96 maxFee;      // never pay more than this per proposal
-    uint32 maxPerDay;   // 0 = unlimited
+struct Account {
+    address funder;       // opened the account; the only one who can change it or withdraw
+    uint128 balance;      // USDC.e that pays for checks
+    uint32 checks;        // checks left; ignored when `limited` is false
+    bool limited;         // true for a subscription, false for PAYG
+    uint96 maxFee;        // never pay more than this per check
+    uint32 maxPerDay;     // 0 = unlimited
     uint32 usedToday;
     uint32 day;
+    RelayerPolicy relayers;
 }
-mapping(address safe => mapping(address depositor => Deposit)) deposits;
+mapping(uint256 accountId => Account) accounts;
+mapping(address safe => mapping(uint256 accountId => bool)) covers;   // which Safes an account pays for
 
-// Subscriptions.
-struct Provider {
-    uint128 balance;          // the provider's own money: margins, released reserves, top-ups
-    uint32 maxPerDayPerSafe;  // 0 = unlimited
-}
-struct Plan {                 // a provider's on-chain offer
-    uint128 price;            // USDC.e paid by the subscriber
-    uint96 reservePerProposal; // locked per proposal; proposals × reservePerProposal ≤ price
-    uint32 proposals;
-    uint32 duration;          // seconds
-    bool active;
-}
-struct Grant {                // one per (safe, provider), created only by buying a plan
-    uint128 reserve;          // locked USDC.e backing `remaining`
-    uint32 remaining;
-    uint64 expiresAt;
-    uint32 usedToday;
-    uint32 day;
-}
-mapping(address provider => Provider) providers;
-mapping(address provider => mapping(uint256 planId => Plan)) plans;
-mapping(address safe => mapping(address provider => Grant)) grants;
-
-// Relayer choice. The zero value means "the council's relayers", which is the default.
-struct RelayerPolicy {
-    bool custom;              // opted in to an own list
-    bool includeCouncil;      // with `custom`: still accept the council's relayers too
+struct RelayerPolicy {    // the zero value means "the council's relayers", the default
+    bool custom;          // opted in to an own list
+    bool includeCouncil;  // with `custom`: still accept the council's relayers too
     mapping(address relayer => bool) own;
 }
-mapping(address safe => mapping(address depositor => RelayerPolicy)) depositRelayers;
-mapping(address provider => RelayerPolicy) providerRelayers;
 ```
 
-The entitlement is keyed by the `safe` address alone, not by `(chainId, safe)`, so it covers that address on every chain. Safe proxy addresses come from `CREATE2` over the factory, the singleton, and the setup call, so the same address on two chains normally means the same Safe set up by the same owners.
+**Funder functions.** Each only touches the caller's own accounts. The council has no access to any of them.
 
-**Funding and management functions.** All are permissionless, and each only touches the caller's own deposit, provider account, or plans. The council has no access to any of them.
+- `open(safes, checks, limited, maxFee, maxPerDay)` creates an account owned by `msg.sender`. For a subscription, `open` pulls `checks × ORACLE.fee()` USDC.e, so 250 checks cost exactly 100 USDC.e at today's fee. For PAYG, the funder deposits separately.
+- `addChecks(accountId, checks)` buys more checks the same way. `deposit(accountId, amount)` adds USDC.e, for PAYG or to top up a subscription after a fee rise. Anyone may deposit into any account.
+- `setSafes(accountId, safes, covered)` adds or removes Safe addresses.
+- `setLimits(accountId, maxFee, maxPerDay)` and `setRelayers(accountId, custom, includeCouncil, relayers, allowed)` set the account's policy.
+- `withdraw(accountId, amount, to)` returns unspent USDC.e to the funder at any time. This is the only hook the contract offers for ending a subscription. When and why a provider uses it stays outside this project. Withdrawing a subscription's balance below what its checks need leaves those checks unpaid until it is topped up.
 
-- `deposit(safe, amount)` and `withdraw(safe, amount, to)` let a depositor manage its own PAYG deposit. `setDepositPolicy(safe, maxFee, maxPerDay)` sets its limits. Withdrawals are always open.
-- `setPlan(planId, price, reservePerProposal, proposals, duration, active)` publishes or changes a provider's plan. It requires `proposals × reservePerProposal ≤ price`. Changing a plan never affects subscriptions already bought.
-- `withdrawProvider(amount, to)` lets a provider take its own balance, and `topUpProvider(provider, amount)` lets anyone add to it. Locked reserves are never part of that balance.
-- `subscribe(provider, planId, safe)` is callable by anyone, usually a Safe owner. See [Subscriptions are backed by locked funds](#subscriptions-are-backed-by-locked-funds).
-- `release(safe, provider)` is permissionless. After a grant expires, it moves the grant's leftover reserve to the provider's balance.
+An account covers its Safe addresses on every chain. Safe proxy addresses come from `CREATE2` over the factory, the singleton, and the setup call, so the same address on two chains normally means the same Safe set up by the same owners.
 
-### Subscriptions are backed by locked funds
+### When the fee changes
 
-When a subscriber buys a plan, the contract splits the payment in two:
-
-- **The locked reserve**, `proposals × reservePerProposal`, is added to the subscriber's grant. Only that Safe's proposals can spend it. The provider cannot withdraw it.
-- **The provider's margin**, `price − reserve`, goes to the provider's balance at once, and the provider can withdraw it.
-
-`subscribe` also requires `reservePerProposal ≥ ORACLE.fee()` at purchase time, so every proposal sold is fully funded at today's fee.
-
-For example, with the fee at `0.40` USDC.e, a provider might offer 100 proposals for 60 USDC.e with a reserve of `0.50` per proposal:
-
-| Step | Grant's locked reserve | Provider's balance |
-| --- | --- | --- |
-| Subscriber pays 60 | 50 (100 × 0.50) | +10 margin |
-| One proposal is paid | −0.50, of which 0.40 goes to the oracle | +0.10 once settled |
-| The oracle refunds a proposal | +0.50, and the proposal is given back | no change |
-| The plan expires with 30 proposals unused | 0 after `release` | +15 |
-
-Each proposal takes one unit, `reserve / remaining`, from the grant. A stacked renewal at a different reserve per proposal is therefore handled correctly. If the fee has risen above that unit, the difference is taken from the provider's balance. If the provider's balance cannot cover it, the proposal reverts. So a provider who sets the reserve too low bears the cost of a fee rise, up to the money it holds in the contract.
-
-Unused proposals at expiry go to the provider, as with any subscription. Returning them to the subscriber instead would be a one-line change to `release`.
+A subscription is sold as a number of checks, but each check is paid at the fee of the moment. Governance changes the fee with a delay of about 3 days, and `ORACLE.pendingFee()` exposes the new value. A check is paid only while both a check and enough balance are left, so the account stops at whichever runs out first. If the fee rises to 0.50, 100 USDC.e covers 200 checks, and the funder tops up to honour the other 50. If the fee falls, the leftover balance stays with the account and can be withdrawn or used for more checks. `maxFee` caps what any single check can cost.
 
 ### Who may propose
 
 `propose` accepts the Safe itself (`msg.sender == transaction.safe`) in every case. A Safe that exists at that address on Gnosis Chain can therefore always sponsor its own proposals without a relayer.
 
-Every other caller is checked against the relayer policy of the entitlement that pays:
+Every other caller is checked against the paying account's relayer policy:
 
 | Policy | Accepted relayers |
 | --- | --- |
@@ -169,9 +133,9 @@ Every other caller is checked against the relayer policy of the entitlement that
 | Own list, council included | The funder's own relayers plus any active council relayer |
 | Own list only | The funder's own relayers only |
 
-A depositor sets the policy for its own deposit with `setDepositRelayers(safe, custom, includeCouncil, relayers, allowed)`. A provider sets one policy for all its subscriptions with `setProviderRelayers(custom, includeCouncil, relayers, allowed)`, for example so that Safe Labs subscriptions are only proposed by Safe Labs' own relayer. A funder's own relayers take effect immediately and need no council approval, because only that funder's entitlement is exposed to them.
+A funder's own relayers take effect immediately and need no council approval, because only that funder's account is exposed to them. Safe Labs would put Rhinestone on its own list for its Safe Pro accounts.
 
-Restricting callers answers the main risk of open proposing. Nothing on Gnosis Chain can check that a Safe's owners on another chain wanted a given transaction. If anyone could propose, anyone could invent junk transactions for a funded Safe for a fraction of a cent of gas each, and each would cost the entitlement the full fee. Sentinels are paid from that fee, so a sentinel operator would profit from it. Relayers are expected to propose only transactions that owners have actually signed, for example ones collected by a Safe transaction service.
+Restricting callers answers the main risk of open proposing. Nothing on Gnosis Chain can check that a Safe's owners on another chain wanted a given transaction. If anyone could propose, anyone could invent junk transactions for a funded Safe for a fraction of a cent of gas each, and each would cost the account the full fee. Sentinels are paid from that fee, so a sentinel operator would profit from it. Relayers are expected to propose only transactions that owners have actually signed.
 
 **The council's relayer list** is a `RelayerMap` library that mirrors the existing `SentinelMap`:
 
@@ -179,29 +143,24 @@ Restricting callers answers the main risk of open proposing. Nothing on Gnosis C
 - `removeRelayer(relayer)` is council-only and takes effect immediately.
 - `isRelayer(relayer)` and `relayerActiveAt(relayer)` are public views, and every change emits an event.
 
-The delay exists because an active council relayer can spend from every entitlement on the default policy, within each one's caps. Funders who disagree with a new relayer have time to opt out to their own list, or to withdraw. Removal is immediate so that a compromised relayer can be cut off at once. Mirroring `SentinelMap` rather than reusing it avoids `Sentinel`-named events in the sponsor's ABI, and leaves the audited `SentinelOracle` code untouched.
+The delay exists because an active council relayer can spend from every account on the default policy, within each account's caps. Funders who disagree with a new relayer have time to opt out to their own list, or to withdraw. Removal is immediate so that a compromised relayer can be cut off at once. Mirroring `SentinelMap` rather than reusing it avoids `Sentinel`-named events in the sponsor's ABI, and leaves the audited `SentinelOracle` code untouched.
 
 ### The propose path
 
 ```solidity
-enum Source { DEPOSIT, GRANT }
-
-function propose(
-    Source source,
-    address funder,                       // the depositor or the provider whose entitlement pays
-    SafeTransaction.T calldata transaction
-) external returns (bytes32 requestId);
+function propose(uint256 accountId, SafeTransaction.T calldata transaction)
+    external returns (bytes32 requestId);
 ```
 
-1. **Pick the entitlement** at `(transaction.safe, funder)` for `source`. Relayers discover entitlements from the `Deposited` and `Subscribed` events, or with a `canPay(source, funder, transaction, relayer)` view.
-2. **Check the caller** is `transaction.safe`, or is accepted by the entitlement's relayer policy.
-3. **Check limits.** For a grant, it must not be expired and `remaining` must be positive. Roll the day counter, then check the daily cap.
+1. **Check coverage.** The account must cover `transaction.safe`. Relayers find accounts from the `Opened` and `SafesSet` events, or with a `canPay(accountId, transaction, relayer)` view.
+2. **Check the caller** is `transaction.safe`, or is accepted by the account's relayer policy.
+3. **Check limits.** For a limited account, `checks` must be positive. Roll the day counter, then check the daily cap.
 4. **Check for duplicates.** Refuse to pay if this contract's last paid request for the same `safeTxHash` is still `PENDING` or `FROZEN`, or if its message was attested (`CONSENSUS.getAttestationSignatureId(message) != 0`). A legitimate retry after a timeout, a denial, or a signing failure is still paid.
-5. **Pay.** Read `fee = ORACLE.fee()`. This already reports a governance change that is due but not yet applied, which is exactly what `postRequest` will pull. For a deposit, require `fee <= maxFee` and debit `fee` from its balance. For a grant, take one unit from its reserve and one from `remaining`, plus any shortfall from the provider's balance, as described above.
-6. **Record.** Compute `requestId` with the existing `ConsensusMessages.transactionProposal(CONSENSUS.domainSeparator(), epoch, ORACLE, keccak256(""), transaction.hash())`, with `epoch` from `CONSENSUS.getActiveEpoch()`. Both are read in the same transaction, so a lazy rollover is reflected consistently. Store the source, funder, Safe, fee, and the amount held for it against `requestId`.
+5. **Pay.** Read `fee = ORACLE.fee()`. This already reports a governance change that is due but not yet applied, which is exactly what `postRequest` will pull. Require `fee <= maxFee` and `balance >= fee`, then debit `fee`, and one check for a limited account.
+6. **Record.** Compute `requestId` with the existing `ConsensusMessages.transactionProposal(CONSENSUS.domainSeparator(), epoch, ORACLE, keccak256(""), transaction.hash())`, with `epoch` from `CONSENSUS.getActiveEpoch()`. Both are read in the same transaction, so a lazy rollover is reflected consistently. Store the account and fee against `requestId`.
 7. **Propose.** `forceApprove(ORACLE, fee)`, call `CONSENSUS.proposeTransaction(ORACLE, "", transaction)`, then `forceApprove(ORACLE, 0)`. The contract never keeps a standing allowance.
 8. **Assert.** The fee token balance dropped by exactly `fee`, and `ORACLE.getRequest(requestId).terms.sponsor == address(this)`. The second check guards the `requestId` derivation against any future divergence from `Consensus`.
-9. **Emit** `Sponsored(requestId, safe, source, funder, msg.sender, fee)` so indexers and the explorer can attribute the request and the relayer that sent it.
+9. **Emit** `Sponsored(requestId, accountId, safe, msg.sender, fee)` so indexers and the explorer can attribute the request and the relayer that sent it.
 
 `ORACLE`, `CONSENSUS`, `PROPOSER_COUNCIL`, and `RELAYER_DELAY` are immutables. The oracle and consensus addresses must never be caller-supplied: the contract approves the oracle, so a caller-chosen oracle would be a drain vector.
 
@@ -209,34 +168,22 @@ The sponsor always passes empty `oracleData`. `SentinelOracle` ignores it, and t
 
 ### Settling refunds
 
-Refunds are pushed by the oracle with no callback, so the contract cannot react to them. Instead, `settle(bytes32[] requestIds)` is permissionless and idempotent. For each final request it reads `ORACLE.getRequest`, then:
-
-| Source | Fee refunded by the oracle | Fee consumed |
-| --- | --- | --- |
-| Deposit | `fee` goes back to the deposit's balance | Nothing more to do |
-| Grant, not expired | The unit goes back to the reserve and `remaining` grows by one. Any shortfall the provider covered goes back to the provider. | The unused part of the held amount goes to the provider |
-| Grant, expired | Everything held goes to the provider | The unused part of the held amount goes to the provider |
-
-It then deletes the record. A request that is still `PENDING` or `FROZEN` is skipped, not reverted, so callers can batch without pre-filtering. Accounting uses the internal ledger only, never `balanceOf(this)`.
-
-### Fee changes
-
-Governance changes the fee with a delay of about 3 days, and `ORACLE.pendingFee()` exposes the new value. Each deposit sets its own `maxFee`. If the fee rises above it, proposals from that deposit revert until the depositor raises the cap. For subscriptions, a fee rise above a plan's reserve per proposal is the provider's cost, paid from its balance. Providers can raise the reserve on new plans with `setPlan`.
+Refunds are pushed by the oracle with no callback, so the contract cannot react to them. Instead, `settle(bytes32[] requestIds)` is permissionless and idempotent. For each final request it reads `ORACLE.getRequest`. If the request was refunded by the rule above, it credits `fee` back to the account's balance, and one check for a limited account. It then deletes the record. A request that is still `PENDING` or `FROZEN` is skipped, not reverted, so relayers can batch settlement with their next proposals without pre-filtering. Accounting uses the internal ledger only, never `balanceOf(this)`.
 
 ### Safenet Proposer Council
 
 The contract's owner is the Safenet Proposer Council: a multisig fixed at deployment as the immutable `PROPOSER_COUNCIL`, following the immutable `GOVERNANCE` and `ARBITRATOR` pattern of `SentinelOracle`. It may be made up of the same people as an existing Safenet body or of different entities. Rotating its members happens inside the multisig.
 
-The council's power is deliberately limited to the default relayer list. It cannot move, freeze, or redirect anyone's deposit, reserve, or balance, and it cannot change fees, caps, plans, or anyone's own relayer list. Its worst-case abuse is approving a malicious relayer. The activation delay, the per-entitlement daily caps, and each funder's ability to opt out to its own list all bound that. Its other failure is removing every relayer. That stops sponsored proposals for funders on the default policy but loses no funds: withdrawals stay open, own-list relayers keep working, and direct proposing still works.
+The council's power is deliberately limited to the default relayer list. It cannot move, freeze, or redirect any account's funds, and it cannot change any account's Safes, checks, limits, or own relayer list. Its worst-case abuse is approving a malicious relayer. The activation delay, the per-account daily caps, and each funder's ability to opt out to its own list all bound that. Its other failure is removing every relayer. That stops sponsored proposals for accounts on the default policy but loses no funds: withdrawals stay open, own-list relayers keep working, and direct proposing still works.
 
-The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus` or `SentinelOracle`, are handled by deploying a new sponsor. Depositors and providers withdraw and move. Locked subscription reserves stay usable in the old contract until they expire. Stray tokens sent to the contract by mistake are swept by a permissionless `sweep()` to `ORACLE.protocolFundsReceiver()`, the Safenet DAO's receiver. It sends only `balanceOf(this)` minus every deposit, provider balance, grant reserve, and amount held for an in-flight request. That can never exceed the truly unattributed amount, because every refund that arrived before settlement is still counted as held.
+The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus` or `SentinelOracle`, are handled by deploying a new sponsor, and funders withdraw and move. Stray tokens sent to the contract by mistake are swept by a permissionless `sweep()` to `ORACLE.protocolFundsReceiver()`, the Safenet DAO's receiver. It sends only `balanceOf(this)` minus every account balance and every in-flight fee. That can never exceed the truly unattributed amount, because every refund that arrived before settlement is still counted as in flight.
 
 ### Non-goals
 
-- Reimbursing relayers for Gnosis Chain gas.
-- Paying gas for executing the Safe transaction on its own chain.
+- Subscription plans, pricing, margins, and expiry. Providers handle them in their own systems.
+- Paying relayers, and Gnosis Chain or execution-chain gas.
 - Any change to the incentive split between sentinels, validators, and the DAO.
-- An owner-signature gate. It was considered and dropped, as recorded under [Decisions](#decisions). It could be added later as an extra opt-in policy if a funder needs protection from its own relayers.
+- An owner-signature gate. It could be added later as an extra opt-in policy if a funder needs protection from its own relayers.
 
 ---
 
@@ -244,18 +191,17 @@ The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus`
 
 | Risk | Mitigation |
 | --- | --- |
-| A stranger drains an entitlement with junk transactions | Only the Safe itself or a relayer accepted by the entitlement's policy can send a sponsored proposal. |
-| A council relayer goes rogue or is compromised | The council removes it immediately. Daily caps limit the damage until then, and funders who opted in to their own list only are unaffected. |
-| A funder's own relayer goes rogue | Only that funder's entitlement is exposed. The funder removes it immediately, and daily caps limit the damage until then. |
-| The council approves a malicious relayer | It only becomes active after `RELAYER_DELAY`, so funders can opt out or withdraw first. The council cannot touch funds directly. |
+| A stranger drains an account with junk transactions | Only the Safe itself or a relayer accepted by the account can send a sponsored proposal. |
+| A council relayer goes rogue or is compromised | The council removes it immediately. Daily caps limit the damage until then, and accounts on an own list only are unaffected. |
+| A funder's own relayer goes rogue | Only that funder's accounts are exposed. The funder removes it immediately, and daily caps limit the damage until then. |
+| The council approves a malicious relayer | It only becomes active after `RELAYER_DELAY`, so funders can opt out or withdraw first. The council cannot touch funds. |
 | The council removes every relayer | No funds are lost. Withdrawals stay open, own-list relayers keep working, Safes on Gnosis Chain can still propose for themselves, and anyone can still propose directly. |
-| A provider spends money owed to subscribers | A purchase locks `proposals × reservePerProposal` in the grant. The provider can only withdraw its margin, released reserves, and its own top-ups. |
 | The same transaction is paid for repeatedly | Fixed empty `oracleData`, so one request per epoch. No new payment while the last request is pending or attested. |
 | Oracle pulls more than expected | Exact `forceApprove` of `fee`, reset to 0 after the call, plus a balance-delta assertion. No standing allowance exists. |
-| Governance raises the fee | Per-deposit `maxFee`, and for subscriptions the provider covers the difference. Both get about 3 days' notice through `pendingFee()`. |
+| Governance raises the fee | Per-account `maxFee`, and checks stop when the balance runs short. Funders get about 3 days' notice through `pendingFee()`. |
 | Mis-derived `requestId` strands a refund | Post-call assertion that `getRequest(requestId).terms.sponsor == address(this)`. |
 | Refund credited twice | `settle` deletes the record before crediting, and only credits final states. |
-| A gift or a third-party subscription changes who may spend an entitlement | Caps, `maxFee`, and relayer policy belong to each entitlement's funder only. |
+| One funder spends or changes another funder's account | Every account function checks `msg.sender == funder`. Only `deposit` is open to anyone, and it can only add money. |
 | Fee token with transfer hooks lets the sponsor block its own refunds | Already a documented constraint on `SentinelOracle.FEE_TOKEN`. The sponsor never reverts on receipt, so it cannot freeze a request. |
 | Reentrancy | The only external calls are to the immutable `Consensus`, `SentinelOracle`, and fee token. Use checks, effects, interactions, plus a reentrancy guard on every function that moves tokens. |
 
@@ -265,23 +211,23 @@ The contract has no pause and no upgrade path. Bugs, or a redeployed `Consensus`
 
 Each phase is one PR. Solidity code targets 100% test coverage, per the repository guidelines, and follows the library-with-struct-`T` pattern (`FROSTParticipantMap`). Tests run against the real `Consensus` (with `MockCoordinator`) and the real `SentinelOracle`. The proof-of-concept test is the starting point.
 
-1. **PAYG core and the council's relayer list.** `RelayerMap`, council-only `addRelayer`/`removeRelayer` with the activation delay, deposits, withdrawals, deposit policy (`maxFee`, `maxPerDay`), `propose` with the `DEPOSIT` source on the default relayer policy, duplicate checks, exact approval, the post-call sponsor assertion, `settle`, `sweep`, and events. Tests cover every row of the refund table, a stranger being rejected, a relayer before and after activation and after removal, the Safe proposing for itself, the daily cap, a duplicate and a legitimate retry, a fee change becoming due mid-flight, and `maxFee`.
-2. **Own relayer lists.** `RelayerPolicy`, `setDepositRelayers`, and the three policy modes, with tests for each.
-3. **Subscriptions.** Providers, plans, `subscribe` with the locked reserve, stacked renewals, the `GRANT` source, provider top-ups for a fee rise, `setProviderRelayers`, expiry, `release`, and the grant rows of the settlement table.
-4. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the council and the delay, the Gnosis Chain address in `docs/configuration.md`, and a sponsored path in `examples/attest-safe-tx.ts` that finds a paying entitlement, sends `propose`, and batches `settle`.
-5. **Explorer and docs.** Show which funder paid for each proposal and which relayer sent it, using the `Sponsored` event, and add a `docs/fee-sponsorship.md` page for Safe owners, providers, relayers, and the council.
-6. **Certora rules and audit**, then remove this epic. Rules to prove:
+1. **Credit accounts and the council's relayer list.** `RelayerMap`, council-only `addRelayer`/`removeRelayer` with the activation delay, `open`, `addChecks`, `deposit`, `withdraw`, `setSafes`, `setLimits`, `propose` on the default relayer policy, duplicate checks, exact approval, the post-call sponsor assertion, `settle`, `sweep`, and events. Tests cover every row of the refund table for both limited and unlimited accounts, a stranger being rejected, a relayer before and after activation and after removal, the Safe proposing for itself, several Safes sharing one account's checks, the daily cap, a duplicate and a legitimate retry, a fee rise leaving checks short until a top-up, and `maxFee`.
+2. **Own relayer lists.** `RelayerPolicy`, `setRelayers`, and the three policy modes, with tests for each.
+3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the council and the delay, the Gnosis Chain address in `docs/configuration.md`, and a sponsored path in `examples/attest-safe-tx.ts` that finds a paying account, sends `propose`, and batches `settle`.
+4. **Explorer and docs.** Show which account paid for each proposal and which relayer sent it, using the `Sponsored` event, and add a `docs/fee-sponsorship.md` page for Safe owners, providers, relayers, and the council.
+5. **Certora rules and audit**, then remove this epic. Rules to prove:
    - only the Safe or an accepted relayer can cause a debit;
-   - no entitlement is debited beyond its balance or count;
+   - no account is debited beyond its balance or its checks;
    - a refunded fee is credited at most once;
-   - one funder can never move another funder's money;
-   - a provider can never withdraw a locked reserve;
+   - only an account's funder can withdraw from it or change it;
    - the council can never move funds;
    - `sweep` never takes owed funds.
 
 ---
 
-## Assumptions to confirm
+## Points to confirm
 
-1. **Unused subscription proposals go to the provider at expiry**, as with a typical subscription. Returning them to the subscriber instead is a one-line change.
-2. **Subscribers do not set their own relayers.** A subscription follows its provider's relayer policy. A subscriber who wants only their own relayer can use a PAYG deposit instead, or pick a provider whose policy suits them.
+1. **One account, several Safes.** A Safe Pro account covers all of a subscriber's Safes, and they share its checks. The alternative is a separate count for each Safe.
+2. **Funders can withdraw what is unspent.** That is all the contract offers for ending a subscription.
+3. **A fee change stops whichever runs out first**, checks or balance. The funder tops up after a fee rise.
+4. **Rhinestone sits on Safe Labs' own relayer list**, so it needs no council approval to serve Safe Pro. The council's list is for relayers that serve everyone.
