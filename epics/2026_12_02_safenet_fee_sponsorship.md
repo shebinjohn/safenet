@@ -117,21 +117,21 @@ mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named
 | `maxFee`, if set | At least today's `fee()`, or the pool could never pay |
 | Events | `PoolCreated` and `RootSet` carry the pool id, owner, root and relayers, so relayers can find pools |
 
-Some things the contract cannot check, so owners settle them first: build a fixed-depth tree of empty slots and fill one slot per Safe with its address, salt `0`, and end date; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer; and call `canPay` before the first real transaction.
+Some things the contract cannot check, so owners settle them first: build a fixed-depth tree with a filler leaf in every slot, and replace one filler per Safe with that Safe's leaf; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer; and call `canPay` before the first real transaction.
 
 ### Membership as a Merkle root
 
-Each leaf is `keccak256(bytes.concat(keccak256(abi.encode(safe, salt, validUntil))))`, verified with OpenZeppelin's `MerkleProof.verifyCalldata`, which is already vendored in `contracts/lib/openzeppelin-contracts`. Double hashing follows OpenZeppelin's guidance against second-preimage attacks.
+Each leaf is `keccak256(bytes.concat(keccak256(abi.encode(safe, validUntil))))`, verified with OpenZeppelin's `MerkleProof.verifyCalldata`, which is already vendored in `contracts/lib/openzeppelin-contracts`. Double hashing follows OpenZeppelin's guidance against second-preimage attacks. There is no salt.
 
-- **Salt.** Not used for now: owners set it to `0`. The field stays in the leaf format because the sponsor has no upgrade path, so pools can add secret salts later for privacy without a new contract.
 - **`validUntil`.** Every leaf has one. `0` means a recurring membership, such as monthly Safe Pro, which lasts until the owner publishes a root without it. A Unix timestamp means a one-time membership, which lapses by itself at that time with no new root.
-- **Fixed slots.** The owner picks the tree's depth up front, for example 20 levels for about a million Safes, with every slot empty (zero). A new member takes the next empty slot, and a leaving member's slot goes back to empty. Nobody else moves, so proofs keep a fixed length and freed slots can be reused. The hash of any empty branch is known in advance.
+- **Fixed slots.** The owner picks the tree's depth up front, for example 20 levels for about a million Safes. A new member replaces the next filler, and a leaving member's slot gets a fresh filler. Nobody else moves, so proofs keep a fixed length and freed slots can be reused.
+- **Filler leaves.** Every empty slot holds the leaf of `(address(0), r)`, where `r` is a random number over the full 64 bits. To an observer a filler looks exactly like a member, so nobody can tell which slots are empty or how many members a pool has. `r` must be random over the full range: a realistic date could be guessed in seconds.
 - **Joining and leaving.** Every change is one new root, published with `setRoot`, however many members change. A new root takes effect immediately, so proofs against the old root stop working at once and relayers refresh them. A failed request charges nothing.
 - **Off-chain tree.** Filling slots on-chain would publish every Safe address, so the tree stays with the owner. The contract stores only the root and checks proofs, so it does not depend on the layout.
-- **Empty slots can never pay.** An empty slot holds zero, and no leaf can hash to zero.
+- **Fillers can never pay.** `propose` refuses any transaction whose `safe` is the zero address, so a filler's proof is useless even to a relayer that knows the tree.
 - **Hashing rule.** OpenZeppelin's `MerkleProof` sorts each pair before hashing, so the owner's tree builder must do the same.
 - **Scale.** A proof for a million members is about 20 hashes, and verifying it costs a small, fixed amount of gas.
-- **Privacy.** The root reveals nothing on its own. Without salts, a used proof carries its nearest neighbours' leaf hashes, which anyone can match by hashing known Safe addresses with likely end dates. Using the pool therefore reveals that Safe and the members next to it, and empty slots show roughly how full the tree is. Accepted for now.
+- **Privacy.** The root reveals nothing on its own. A used proof reveals the proposing Safe and carries its nearest neighbours' leaf hashes. Fillers among them stay unreadable. A real neighbour with end date `0`, or a guessable date, can be matched by hashing known Safe addresses. Accepted.
 
 ### Who may spend a pool
 
@@ -152,14 +152,13 @@ Restricting callers answers the main risk of open proposing. Nothing on Gnosis C
 function propose(
     uint256 poolId,
     SafeTransaction.T calldata transaction,
-    bytes32 salt,
     uint64 validUntil,
     bytes32[] calldata proof
 ) external returns (bytes32 requestId);
 ```
 
 1. **Pool and caller.** The pool exists. The caller is `transaction.safe`, or a relayer the owner named that is not blocked, unless the pool opted out of blocks.
-2. **Membership.** The leaf for `(transaction.safe, salt, validUntil)` verifies against the pool's current root, and `validUntil` is `0` or has not passed.
+2. **Membership.** `transaction.safe` is not the zero address, the leaf for `(transaction.safe, validUntil)` verifies against the pool's current root, and `validUntil` is `0` or has not passed.
 3. **Limits.** The daily cap, if set.
 4. **Duplicates.** Refuse to pay if this contract's last paid request for the same `safeTxHash` is still `PENDING` or `FROZEN`, or if its message was attested. A legitimate retry after a timeout, a denial, or a signing failure is still paid.
 5. **Pay.** Read `fee` from the live oracle. Require `fee <= maxFee` when a cap is set, and `balance >= fee`, then debit it.
@@ -217,7 +216,8 @@ There is no pause and no upgrade path for the sponsor itself.
 | --- | --- |
 | A stranger drains a pool with junk transactions | Only the Safe itself or a relayer the pool accepts can spend it, and only for Safes with a valid proof. |
 | A non-member is paid for | Every request must carry a proof against the pool's current root. |
-| Member list leaks | Only the root is on-chain. Without salts, each used proof reveals the proposing Safe and its nearest neighbours. Accepted for now; owners can add salts later with no contract change. |
+| Member list leaks | Only the root is on-chain. Filler leaves hide which slots are empty. Each used proof reveals the proposing Safe, and real neighbours whose end date is guessable. Accepted. |
+| A filler leaf is used to pay | `propose` refuses the zero address, which only fillers use. |
 | A removed member keeps using the pool | A new root invalidates every old proof at once. A one-time member's `validUntil` lapses with no new root. |
 | A relayer goes rogue or is compromised | The council blocks it in every pool that follows blocks, at once, and owners can remove it from their own list immediately. Daily caps limit the damage until then. |
 | The council pushes a relayer onto pools | Impossible: only a pool's owner can name its relayers. |
@@ -236,9 +236,9 @@ There is no pause and no upgrade path for the sponsor itself.
 
 Each phase is one PR. Solidity code targets 100% test coverage, per the repository guidelines, and follows the library-with-struct-`T` pattern (`FROSTParticipantMap`). Tests run against the real `Consensus` (with `MockCoordinator`) and the real `SentinelOracle`. The proof-of-concept test is the starting point.
 
-1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with `validUntil` and the salt field, per-pool relayer lists, `propose`, duplicate checks, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired one-time leaves and recurring leaves with `0`, a Safe in two pools, and fee changes becoming due mid-flight.
+1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with `validUntil`, the zero-address refusal, per-pool relayer lists, `propose`, duplicate checks, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired one-time leaves and recurring leaves with `0`, a Safe in two pools, and fee changes becoming due mid-flight.
 2. **Council.** `blockRelayer`/`unblockRelayer` with the per-pool opt-out, and `scheduleCore`/`cancelCore`/`applyCore` with in-flight requests settling against their recorded oracle, all behind the single `DELAY`.
-3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the core contracts, the council and the delay. The Gnosis Chain address in `docs/configuration.md`. A TypeScript helper in `examples/` that builds a fixed-depth tree with empty slots, fills and empties slots, produces proofs, finds a pool, sends `propose`, and batches `settle`.
+3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the core contracts, the council and the delay. The Gnosis Chain address in `docs/configuration.md`. A TypeScript helper in `examples/` that builds a fixed-depth tree of random filler leaves, replaces fillers with members and back, produces proofs, finds a pool, sends `propose`, and batches `settle`.
 4. **Explorer and docs.** Show which pool paid for each proposal and which relayer sent it, using the `Sponsored` event. Add a `docs/fee-sponsorship.md` page for pool owners, relayers, and the council.
 5. **Certora rules and audit**, then remove this epic. Rules to prove:
    - only the Safe or a relayer the owner named, and not blocked, can cause a debit, and only with a valid proof;
@@ -255,13 +255,11 @@ Each phase is one PR. Solidity code targets 100% test coverage, per the reposito
 Every question raised during planning is settled:
 
 - Every leaf has an end date: `0` for a recurring membership, a Unix timestamp for a one-time membership. Cancelled recurring members are removed in the owner's next root update.
-- Salts are not used for now. The leaf keeps a salt field, set to `0`, so privacy can be added later without a new contract.
-- The tree has a fixed depth, built off-chain, and members fill its empty slots one by one.
+- Salts are removed. A leaf is the hash of the Safe address and its end date.
+- The tree has a fixed depth and is built off-chain. Empty slots hold random filler leaves for the zero address, which members replace one by one, and the contract refuses the zero address.
 - A new root takes effect immediately.
 - Every pool names at least one relayer, and the owner cannot remove the last one.
 - A member Safe on Gnosis Chain may propose for itself, naming in its request a pool it belongs to.
 - The council can only block relayers and switch the core contracts, both behind one 7-day delay where a delay applies.
 - Revealing which pool paid for a Safe, when the pool is used, is accepted.
 - Pool ownership can be transferred.
-
-One point to confirm: keep the salt field at `0` (recommended), or remove it from the leaf format. Removing it means a new contract, and a move of every pool, if privacy comes back.
