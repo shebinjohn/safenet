@@ -22,7 +22,7 @@ So today a proposer must hold USDC.e on Gnosis Chain, approve the oracle, and pa
 
 - **Anyone can create a pool**, fund it with USDC.e, and publish a **Merkle root** of the Safe addresses it pays for. No member list is ever stored on-chain.
 - **A subscription is a pool.** Safe Labs creates pool 1 for Safe Pro, keeps the member tree off-chain, and publishes only its root. For each Pro user's transaction it hands Rhinestone the transaction and that user's proof. How many checks each user gets, and how Rhinestone is paid, stays between Safe Labs and Rhinestone.
-- **A top-up is a pool too.** A Safe owner creates a pool whose root is their one Safe, or a few Safes. Anyone can deposit into any pool, which is how gifts work.
+- **A top-up is a pool too.** A pool whose root is one Safe, or a few Safes, is a pay-as-you-go top-up. Safe{Wallet} can create one for a user from a payment bridged from any chain, as described in [Pay as you go with Safe{Wallet}](#pay-as-you-go-with-safewallet). Anyone can deposit into any pool, which is how gifts work.
 - **The relayer always names the pool** and attaches the Safe's proof. The contract never chooses a pool and never falls back to another.
 - **Each check costs the oracle's fee at that moment**, read from `SentinelOracle.fee()`. No checks are counted on-chain.
 
@@ -60,7 +60,7 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 | Account model | One kind of account, a pool. Anyone can create one. A Safe's own top-up is a pool covering that Safe. |
 | Membership | A Merkle root of member leaves, so no member list is kept on-chain. Chosen for scale and for Pro users' privacy. |
 | Choosing the payer | The relayer always names the pool. The contract never chooses and never falls back. |
-| Deposits and withdrawals | Anyone can deposit into any pool. Only the pool's owner can withdraw, at any time. |
+| Deposits and withdrawals | Anyone can create a pool for any owner address and deposit into any pool. Only the pool's owner can withdraw, at any time. |
 | Fee | Read from `SentinelOracle` at every check. No fee setting in the sponsor. |
 | Contract owner | The Safenet Proposer Council, set once at deployment. |
 | Relayers | Each pool's owner names its own relayers, always at least one. There is no council list, and the council cannot approve relayers. |
@@ -104,7 +104,7 @@ mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named
 
 **Pool functions.**
 
-- `createPool(root, relayers, ignoreBlocks, maxFee, maxPerDay, amount)` is permissionless. The caller becomes the owner.
+- `createPool(owner, root, relayers, ignoreBlocks, maxFee, maxPerDay, amount)` is permissionless, and the owner is a parameter, so anyone can create a pool for any address. The caller only spends its own deposit, so this gives nobody power over anyone else's money.
 - `deposit(id, amount)` is open to anyone.
 - `withdraw(id, amount, to)`, `setRoot(id, root)`, `setRelayers(...)`, `setLimits(...)` and `transferOwnership(id, newOwner)` are owner-only. `setRoot` and `setRelayers` take effect immediately and only affect that pool.
 
@@ -112,7 +112,7 @@ mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named
 
 | Check | Rule |
 | --- | --- |
-| Owner | The caller |
+| Owner | Any address the caller names. The caller only spends its own deposit. |
 | Root | Not zero. A pool for one Safe uses that Safe's leaf as its root, and its proofs are empty. |
 | Relayers | At least one, no zero address, at most 50 per call. No council approval exists. `setRelayers` reverts if it would remove the last one. |
 | `maxFee`, if set | At least today's `fee()`, or the pool could never pay |
@@ -258,6 +258,39 @@ Recommendations for pool owners:
 
 **Possible extension: owner authorization.** Not part of the first version, and documented as a way to remove this risk later. The pool owner's service would sign the pool id, the Safe transaction hash and the current epoch, and `propose` would refuse any request without a valid signature from the key the owner set. A signature is only valid in its epoch, and the oracle already refuses a second request for the same transaction within an epoch, so there is no replay and no extra storage. Spam would then need the owner's key, and the relayer would become a carrier that the owner could replace or multiply freely. A pool whose owner signs every transaction might not need a member tree at all. The costs are an online signing service with a well-protected key, a new signature when a request misses its epoch, and roughly 6,000 more gas per proposal (an estimate).
 
+### Pay as you go with Safe{Wallet}
+
+A user prepays Safenet checks for their own Safe from inside Safe{Wallet}, paying in any token on any chain.
+
+**Relaying covers proposing Safenet checks on Gnosis Chain, and settling refunds, only. Executing the transaction on the Safe's own chain is never covered: it happens as today, paid as today.**
+
+Setting up:
+
+1. The user opens Safenet checks in Safe{Wallet}. The wallet explains that once the guard or Safenet policy is enabled, every covered transaction needs a check, including later top-ups from this Safe, and recommends topping up first.
+2. The wallet checks whether this Safe exists on Gnosis Chain at the same address with the same owners and threshold. That decides who owns the pool.
+3. The user chooses an amount, where to pay from, and a relayer: Safe{Wallet}'s relaying for up to _n_ proposals, their own relayer, or both.
+4. The wallet shows a quote: amount paid, bridging cost, relaying cost, USDC.e reaching the pool, and checks covered at today's fee. For example, 12.00 USDC paid, 0.50 bridging, 1.50 relaying for up to 25 proposals, 10.00 USDC.e reaching the pool, which is 25 checks at 0.40.
+5. The user pays, from this Safe or from any other address.
+6. Safe{Wallet}'s top-up service bridges the payment to USDC.e on Gnosis Chain and keeps its fee.
+7. The first time, the service calls `createPool` for the chosen owner, with this Safe as its only member, end date `0`, the chosen relayers and a daily cap. Later it only calls `deposit`.
+8. The wallet shows the top-up as pending until it lands.
+9. The user enables the guard or policy. That transaction needs no check, because the guard is not active until it runs.
+
+Using it: the user signs a transaction; the wallet confirms the pool can pay with `canPay`; the chosen relayer proposes it, naming the pool with an empty proof; the wallet attaches the attestation in the wrapper the Safe's guard expects; execution happens as today; Safe{Wallet}'s relayer batches `settle` so refunds return to the pool.
+
+Who owns the pool:
+
+| What the wallet finds on Gnosis Chain | Pool owner |
+| --- | --- |
+| This Safe, at the same address, with the same owners and threshold | That Safe. Only its owners, signing on Gnosis Chain, control the pool. |
+| No Safe at that address, or one with a different setup | An owner address the user chooses. The Safe still uses the pool through its leaf. The wallet warns that for a multisig this puts one person in control. |
+
+The wallet compares the current owners and threshold, not just the address: a copy deployed on Gnosis Chain from the Safe's original setup may hold owners the Safe has since removed. Paying for checks never depends on the owner, because the pool's relayers are named when it is created.
+
+Guard timing: no Safe has the guard or Safenet policy installed today. Before the guard is enabled, a top-up from the Safe needs no check. Once it is enabled, a top-up from the Safe is allowed and its check is paid from the remaining balance, with a warning if less than one fee remains. A top-up from any other address never needs a check, which also sets up a first pool for an already guarded Safe.
+
+Safe{Wallet}'s relaying package and the pool balance are separate: the wallet counts relayed proposals off-chain, and the contract does not know about the package. Safe{Wallet}'s top-up service takes the user's payment, so it is the counterparty for that payment; converting and bridging user funds should get a legal review.
+
 ### Open for Safe Labs
 
 Two things Safe Labs needs are outside the contract and stay open whichever design is built.
@@ -317,6 +350,10 @@ Each phase is one PR. Solidity code targets 100% test coverage, per the reposito
 
 Every question raised during planning is settled:
 
+- Anyone can create a pool for any owner address: `createPool` takes the owner as a parameter.
+- A pay-as-you-go pool is owned by the Safe itself on Gnosis Chain when it exists there with the same owners and threshold, and otherwise by an owner the user chooses, while the Safe still uses the pool.
+- Safe{Wallet}'s relaying covers proposing checks and settling refunds only. Executing transactions is never covered.
+- The wallet tells every user that once the guard is enabled, covered transactions need a check. A guarded Safe can top up from itself, with that check paid from the balance, or from any other address.
 - Every leaf has an end date: `0` for a recurring membership, a Unix timestamp for a one-time membership. Cancelled recurring members are removed in the owner's next root update.
 - Salts are removed. A leaf is the hash of the Safe address and its end date.
 - The tree has a fixed depth and is built off-chain. Empty slots hold random filler leaves for the zero address, which members replace one by one, and the contract refuses the zero address.
