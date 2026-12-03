@@ -63,7 +63,10 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 | Deposits and withdrawals | Anyone can deposit into any pool. Only the pool's owner can withdraw, at any time. |
 | Fee | Read from `SentinelOracle` at every check. No fee setting in the sponsor. |
 | Contract owner | The Safenet Proposer Council, set once at deployment. |
-| Council powers | Manage the council's relayer list, block a relayer everywhere (each pool can opt out), and switch to a new `Consensus` and `SentinelOracle` after a delay. No power to move a pool's money. |
+| Relayers | Each pool's owner names its own relayers. There is no council list, and the council cannot approve relayers. |
+| Council powers | Block a relayer everywhere (each pool can opt out), and switch to a new `Consensus` and `SentinelOracle`. No power to approve a relayer or move a pool's money. |
+| Delays | One `DELAY` of 7 days, for unblocking a relayer and for switching the core contracts. |
+| Membership end date | Every leaf has one: `0` for a recurring membership such as monthly Safe Pro, a Unix timestamp for a one-time membership. |
 | Refunds | Recorded by request id at `propose`, and credited back to the pool that paid. |
 | Chain scope | A leaf covers its Safe address on every chain. |
 | Out of scope | Subscription pricing, per-user quotas, relayer payment, and gas. |
@@ -83,12 +86,9 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 ### Pools
 
 ```solidity
-enum RelayerMode { COUNCIL, OWN_AND_COUNCIL, OWN_ONLY }
-
 struct Pool {
     address owner;        // the only address that can change it or withdraw
     bytes32 root;         // Merkle root of member leaves
-    RelayerMode mode;
     bool ignoreBlocks;    // opted out of council blocks
     uint128 balance;      // USDC.e; checks covered = balance / fee
     uint96 maxFee;        // optional cap per check, 0 = no cap
@@ -97,14 +97,14 @@ struct Pool {
     uint32 day;
 }
 mapping(uint256 poolId => Pool) pools;
-mapping(uint256 poolId => mapping(address relayer => bool)) ownRelayers;
+mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named by the owner
 ```
 
 **Pool functions.**
 
-- `createPool(root, mode, relayers, ignoreBlocks, maxFee, maxPerDay, amount)` is permissionless. The caller becomes the owner.
+- `createPool(root, relayers, ignoreBlocks, maxFee, maxPerDay, amount)` is permissionless. The caller becomes the owner.
 - `deposit(id, amount)` is open to anyone.
-- `withdraw(id, amount, to)`, `setRoot(id, root)`, `setRelayers(...)`, `setLimits(...)` and `transferOwnership(id, newOwner)` are owner-only.
+- `withdraw(id, amount, to)`, `setRoot(id, root)`, `setRelayers(...)`, `setLimits(...)` and `transferOwnership(id, newOwner)` are owner-only. `setRoot` and `setRelayers` take effect immediately and only affect that pool.
 
 **Checks when a pool is created or changed.** A setup mistake reverts instead of losing money:
 
@@ -112,32 +112,32 @@ mapping(uint256 poolId => mapping(address relayer => bool)) ownRelayers;
 | --- | --- |
 | Owner | The caller |
 | Root | Not zero. A pool for one Safe uses that Safe's leaf as its root, and its proofs are empty. |
-| Relayer mode | One of the three. An own-list mode needs at least one named relayer. |
-| Named relayers | Not zero, at most 50 per call. No council approval needed, because a pool only pays for its own members. |
+| Relayers | The owner's own list: no zero address, at most 50 per call. No council approval exists. An empty list means only member Safes calling from Gnosis Chain can spend the pool. |
 | `maxFee`, if set | At least today's `fee()`, or the pool could never pay |
 | Events | `PoolCreated` and `RootSet` carry the pool id, owner, root and relayers, so relayers can find pools |
 
-Some things the contract cannot check, so owners settle them first: build the tree with a fresh random salt per Safe and keep the leaves private; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer only; and call `canPay` before the first real transaction.
+Some things the contract cannot check, so owners settle them first: build the tree with a fresh random salt and an end date per Safe, and keep the leaves private; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer only; and call `canPay` before the first real transaction.
 
 ### Membership as a Merkle root
 
 Each leaf is `keccak256(bytes.concat(keccak256(abi.encode(safe, salt, validUntil))))`, verified with OpenZeppelin's `MerkleProof.verifyCalldata`, which is already vendored in `contracts/lib/openzeppelin-contracts`. Double hashing follows OpenZeppelin's guidance against second-preimage attacks.
 
 - **Salt.** A random secret per member, held by the pool owner and shared with its relayer. Without it, anyone could hash every known Safe address and match the sibling hashes inside a used proof, revealing other members.
-- **`validUntil`.** An optional end timestamp, 0 for none. Membership lapses at that time with no new root.
-- **Joining and leaving.** The owner builds a new tree off-chain and publishes its root with `setRoot`, in one transaction however many members change.
+- **`validUntil`.** Every leaf has one. `0` means a recurring membership, such as monthly Safe Pro, which lasts until the owner publishes a root without it. A Unix timestamp means a one-time membership, which lapses by itself at that time with no new root.
+- **Joining and leaving.** The owner builds a new tree off-chain and publishes its root with `setRoot`, in one transaction however many members change. A new root takes effect immediately, so proofs against the old root stop working at once and relayers refresh them. A failed request charges nothing.
 - **Scale.** A proof for a million members is about 20 hashes, and verifying it costs a small, fixed amount of gas.
 - **Privacy.** The root reveals nothing. A used proof reveals that one Safe used that pool for that check. Safenet already publishes the Safe of every proposal, so only the link to the pool is new.
 
-### Which relayers a pool accepts
+### Who may spend a pool
 
-| Who sends the request | `COUNCIL` (default) | `OWN_AND_COUNCIL` | `OWN_ONLY` |
-| --- | --- | --- | --- |
-| The Safe itself, from Gnosis Chain, as a member | Yes | Yes | Yes |
-| A council relayer the owner did not name | Yes | Yes | No |
-| A relayer the owner named | No | Yes | Yes |
-| A relayer the council blocked | No | No, unless the pool opted out | No, unless the pool opted out |
-| Anyone else | No | No | No |
+Each pool's owner names its own relayers. Wallets can pre-fill a relayer for their users, the way Safe{Wallet} would pre-fill Rhinestone.
+
+| Who sends the request | Pool follows council blocks (default) | Pool opted out of council blocks |
+| --- | --- | --- |
+| The Safe itself, from Gnosis Chain, as a member | Yes | Yes |
+| A relayer the owner named | Yes | Yes |
+| A relayer the owner named that the council blocked | No | Yes |
+| Anyone else | No | No |
 
 Restricting callers answers the main risk of open proposing. Nothing on Gnosis Chain can check that a Safe's owners on another chain wanted a given transaction. If anyone could propose, anyone holding a member's proof could invent junk transactions for that Safe, and each would cost the pool the full fee. Sentinels are paid from that fee, so a sentinel operator would profit from it.
 
@@ -153,8 +153,8 @@ function propose(
 ) external returns (bytes32 requestId);
 ```
 
-1. **Pool and caller.** The pool exists. The caller is `transaction.safe`, or a relayer accepted by the pool's mode and not blocked, unless the pool opted out of blocks.
-2. **Membership.** The leaf for `(transaction.safe, salt, validUntil)` verifies against the pool's current root, and `validUntil` has not passed.
+1. **Pool and caller.** The pool exists. The caller is `transaction.safe`, or a relayer the owner named that is not blocked, unless the pool opted out of blocks.
+2. **Membership.** The leaf for `(transaction.safe, salt, validUntil)` verifies against the pool's current root, and `validUntil` is `0` or has not passed.
 3. **Limits.** The daily cap, if set.
 4. **Duplicates.** Refuse to pay if this contract's last paid request for the same `safeTxHash` is still `PENDING` or `FROZEN`, or if its message was attested. A legitimate retry after a timeout, a denial, or a signing failure is still paid.
 5. **Pay.** Read `fee` from the live oracle. Require `fee <= maxFee` when a cap is set, and `balance >= fee`, then debit it.
@@ -165,7 +165,7 @@ function propose(
 
 The sponsor always passes empty `oracleData`. `SentinelOracle` ignores it, and the guard accepts any value. Fixing it means a given Safe transaction maps to exactly one request per epoch. If anyone proposes the same message directly first, `SentinelOracle` reverts with `RequestAlreadyExists` and nothing is charged.
 
-If a Safe is a member of two pools that both accept the same relayer, for example a Pro user who also created their own pool naming Rhinestone, the relayer names one of them in each request. The duplicate check means the transaction is never paid twice, and the `Sponsored` event records which pool paid.
+If a Safe is a member of two pools that both named the same relayer, for example a Pro user who also created their own pool naming Rhinestone, the relayer names one of them in each request. The duplicate check means the transaction is never paid twice, and the `Sponsored` event records which pool paid.
 
 ### Settling refunds
 
@@ -184,16 +184,15 @@ The sponsor stores no fee. At every check it reads the live oracle's `fee()`, wh
 
 ### Safenet Proposer Council
 
-The contract's owner is the Safenet Proposer Council, a multisig fixed at deployment. It has four powers, and none of them can move a pool's money directly.
+The contract's owner is the Safenet Proposer Council, a multisig fixed at deployment. It has two powers, and neither can approve a relayer or move a pool's money. Every delay in the contract is the same immutable `DELAY` of 7 days (120,960 blocks at Gnosis Chain's 5-second blocks).
 
 | Power | Takes effect | Limit |
 | --- | --- | --- |
-| `addRelayer` to the council's list | After `RELAYER_DELAY` (about 3 days). `initialRelayers` given to the constructor, such as Rhinestone, are active at once. | Only affects pools that accept council relayers |
-| `removeRelayer` | Immediately | Pools that named it on their own list keep it |
-| `blockRelayer(relayer, reason)` | Immediately. `unblockRelayer` waits `RELAYER_DELAY`. | Pools with `ignoreBlocks` set are unaffected. A block can only refuse spending. |
-| `scheduleCore(consensus, oracle)`, then `applyCore()` | After `CORE_DELAY`. The council can `cancelCore` before then. | The new oracle must use the same fee token and accept the new `Consensus` as its `PROPOSER`. Checked at scheduling and again at applying. |
+| `blockRelayer(relayer, reason)` | Immediately | Pools with `ignoreBlocks` set are unaffected. A block can only refuse spending. |
+| `unblockRelayer(relayer)` | After `DELAY` | Pools still decide for themselves whether to name it |
+| `scheduleCore(consensus, oracle)`, then `applyCore()` | After `DELAY`. The council can `cancelCore` before then. | The new oracle must use the same fee token and accept the new `Consensus` as its `PROPOSER`. Checked at scheduling and again at applying. |
 
-The core switch keeps pools usable if Safenet ever redeploys its core contracts, so no money is stranded. It is also the council's strongest power: a malicious switch could point fees at a contract that charges too much. The protection is the delay, during which owners can withdraw, plus each pool's optional fee cap. Checks in flight during a switch settle against the oracle recorded for them.
+The core switch keeps pools usable if Safenet ever redeploys its core contracts, so no money is stranded. It is also the council's strongest power: a malicious switch could point fees at a contract that charges too much. The protection is the 7-day notice, during which owners can withdraw, plus each pool's optional fee cap. Checks in flight during a switch settle against the oracle recorded for them.
 
 Stray tokens sent to the contract by mistake are swept by a permissionless `sweep()` to the live oracle's `protocolFundsReceiver()`. It sends only `balanceOf(this)` minus every pool balance and every in-flight fee.
 
@@ -214,10 +213,10 @@ There is no pause and no upgrade path for the sponsor itself.
 | A stranger drains a pool with junk transactions | Only the Safe itself or a relayer the pool accepts can spend it, and only for Safes with a valid proof. |
 | A non-member is paid for | Every request must carry a proof against the pool's current root. |
 | Member list leaks | Only the root is on-chain. Salted leaves stop sibling hashes in a used proof from being matched to addresses. |
-| A removed member keeps using the pool | A new root invalidates every old proof at once. `validUntil` lapses membership with no new root. |
-| A relayer goes rogue or is compromised | The council blocks it everywhere at once, and owners can remove it from their own list. Daily caps limit the damage until then. |
-| The council approves a malicious relayer | It only becomes active after `RELAYER_DELAY`, and only for pools in a council mode. |
-| The council switches to malicious core contracts | `CORE_DELAY`, cancellable, with compatibility checks. Owners can withdraw during the delay. An optional per-pool `maxFee` bounds each charge. |
+| A removed member keeps using the pool | A new root invalidates every old proof at once. A one-time member's `validUntil` lapses with no new root. |
+| A relayer goes rogue or is compromised | The council blocks it in every pool that follows blocks, at once, and owners can remove it from their own list immediately. Daily caps limit the damage until then. |
+| The council pushes a relayer onto pools | Impossible: only a pool's owner can name its relayers. |
+| The council switches to malicious core contracts | The 7-day `DELAY`, cancellable, with compatibility checks. Owners can withdraw during the delay. An optional per-pool `maxFee` bounds each charge. |
 | The same transaction is paid for repeatedly | Fixed empty `oracleData`, so one request per epoch. No new payment while the last request is pending or attested. |
 | Oracle pulls more than expected | The fee is read from the oracle, approved exactly, and reset to 0 after the call, plus a balance-delta assertion. |
 | Mis-derived `requestId` strands a refund | Post-call assertion that `getRequest(requestId).terms.sponsor == address(this)`. |
@@ -232,28 +231,23 @@ There is no pause and no upgrade path for the sponsor itself.
 
 Each phase is one PR. Solidity code targets 100% test coverage, per the repository guidelines, and follows the library-with-struct-`T` pattern (`FROSTParticipantMap`). Tests run against the real `Consensus` (with `MockCoordinator`) and the real `SentinelOracle`. The proof-of-concept test is the starting point.
 
-1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with salted leaves and `validUntil`, the three relayer modes, `propose`, duplicate checks, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired leaves, a Safe in two pools, and fee changes becoming due mid-flight.
-2. **Council.** `RelayerMap` mirroring `SentinelMap`, `initialRelayers`, `addRelayer`/`removeRelayer`, `blockRelayer`/`unblockRelayer` with the per-pool opt-out, and `scheduleCore`/`cancelCore`/`applyCore` with in-flight requests settling against their recorded oracle.
-3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the council, both delays and the initial relayers. The Gnosis Chain address in `docs/configuration.md`. A TypeScript helper in `examples/` that builds a salted tree, produces proofs, finds a pool, sends `propose`, and batches `settle`.
+1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with salted leaves and `validUntil`, per-pool relayer lists, `propose`, duplicate checks, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired one-time leaves and recurring leaves with `0`, a Safe in two pools, and fee changes becoming due mid-flight.
+2. **Council.** `blockRelayer`/`unblockRelayer` with the per-pool opt-out, and `scheduleCore`/`cancelCore`/`applyCore` with in-flight requests settling against their recorded oracle, all behind the single `DELAY`.
+3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the core contracts, the council and the delay. The Gnosis Chain address in `docs/configuration.md`. A TypeScript helper in `examples/` that builds a salted tree, produces proofs, finds a pool, sends `propose`, and batches `settle`.
 4. **Explorer and docs.** Show which pool paid for each proposal and which relayer sent it, using the `Sponsored` event. Add a `docs/fee-sponsorship.md` page for pool owners, relayers, and the council.
 5. **Certora rules and audit**, then remove this epic. Rules to prove:
-   - only the Safe or an accepted, unblocked relayer can cause a debit, and only with a valid proof;
+   - only the Safe or a relayer the owner named, and not blocked, can cause a debit, and only with a valid proof;
    - no pool is debited beyond its balance, or by more than the live oracle's fee;
    - a refunded fee is credited at most once, and only to the pool that paid;
    - only a pool's owner can withdraw from it or change it;
-   - the council can never move a pool's money;
+   - the council can never move a pool's money or name a pool's relayers;
    - `sweep` never takes owed funds.
 
 ---
 
 ## Open questions
 
-The design above uses the recommended answer for each.
+Settled: every leaf has a salt and an end date (`0` recurring, timestamp one-time), new roots take effect immediately, the council only blocks relayers, a member Safe may propose for itself, one 7-day delay, the pool link revealed on use is accepted, and pool ownership is transferable.
 
-1. **Salted leaves with an optional end date.** Recommended: yes to both.
-2. **A new root takes effect at once.** Recommended: yes, with relayers refreshing proofs, rather than also accepting the previous root for a window.
-3. **Any pool may name relayers the council has not approved.** Recommended: yes, with the council's relayers as the default.
-4. **A Safe on Gnosis Chain may propose for itself from a pool it belongs to.** Recommended: yes, in every relayer mode.
-5. **`CORE_DELAY` length.** Recommended: about 7 days, longer than the 3-day relayer delay.
-6. **Using a pool reveals that Safe's link to the pool.** Recommended: accept it.
-7. **Pool ownership can be transferred.** Recommended: yes.
+1. **May a pool name no relayers?** Then only member Safes calling from Gnosis Chain could spend it. Recommended: allow it, and have wallets always pre-fill a relayer.
+2. **Recurring members with end date `0`.** They stay covered until the owner publishes a root without them, so a missed root update keeps paying for a cancelled member. Recommended: keep `0` for recurring, as decided, and remove cancelled members in the next root update.
