@@ -2,7 +2,7 @@
 
 Component: a new periphery contract under `contracts/src/periphery/` (`SafenetFeeSponsor.sol` plus its libraries), relayer tooling in `examples/`, and explorer support. **No change to `Consensus`, `SentinelOracle`, `FROSTCoordinator`, `SafenetGuard`, the validator, or the sentinel.**
 
-Visual explainer, with every usage scenario, the pseudo code, and the settled decisions: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
+Visual explainer, with every usage scenario, the pseudo code, the gas measurements, and the settled decisions: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
 
 ---
 
@@ -69,6 +69,7 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 | Membership end date | Every leaf has one: `0` for a recurring membership such as monthly Safe Pro, a Unix timestamp for a one-time membership. |
 | Refunds | Recorded by request id at `propose`, and credited back to the pool that paid. |
 | Chain scope | A leaf covers its Safe address on every chain. |
+| Contract version | The lean version, at about 239,000 gas per proposal for a 21-level tree. See [Tree size and gas](#tree-size-and-gas). |
 | Out of scope | Subscription pricing, per-user quotas, relayer payment, and gas. |
 
 ---
@@ -160,17 +161,16 @@ function propose(
 
 1. **Pool and caller.** The pool exists. The caller is `transaction.safe`, or a relayer the owner named that is not blocked, unless the pool opted out of blocks.
 2. **Membership.** `transaction.safe` is not the zero address, the leaf for `(transaction.safe, validUntil)` verifies against the pool's current root, and `validUntil` is `0` or has not passed.
-3. **Limits.** The daily cap, if set.
-4. **Duplicates.** Refuse to pay if this contract's last paid request for the same `safeTxHash` is still `PENDING` or `FROZEN`, or if its message was attested. A legitimate retry after a timeout, a denial, or a signing failure is still paid.
-5. **Pay.** Read `fee` from the live oracle. Require `fee <= maxFee` when a cap is set, and `balance >= fee`, then debit it.
-6. **Record.** Compute `requestId` with the existing `ConsensusMessages.transactionProposal(consensus.domainSeparator(), epoch, oracle, keccak256(""), transaction.hash())`, with `epoch` from `consensus.getActiveEpoch()`. Store the pool, the fee, and which core contracts were used.
-7. **Propose.** `forceApprove(oracle, fee)`, call `consensus.proposeTransaction(oracle, "", transaction)`, then `forceApprove(oracle, 0)`. The contract never keeps a standing allowance.
-8. **Assert.** The fee token balance dropped by exactly `fee`, and `oracle.getRequest(requestId).terms.sponsor == address(this)`.
-9. **Emit** `Sponsored(requestId, poolId, safe, msg.sender, fee)`.
+3. **Limits.** The daily cap, tracked only when the owner set one.
+4. **Pay.** Read `fee` from the live oracle. Require `fee <= maxFee` when a cap is set, and `balance >= fee`, then debit the pool. The running total of what the contract owes is unchanged, because the fee is now in flight.
+5. **Record.** Compute `requestId` with the existing `ConsensusMessages.transactionProposal(consensus.domainSeparator(), epoch, oracle, keccak256(""), transaction.hash())`, with `epoch` from `consensus.getActiveEpoch()`. Store `inFlight[requestId] = (uint64 poolId, uint96 fee, uint32 core)` in one storage slot.
+6. **Propose.** `forceApprove(oracle, fee)`, then call `consensus.proposeTransaction(oracle, "", transaction)`. The oracle's `transferFrom` spends the approval back to zero, so no reset call is needed and no allowance is ever left behind.
+7. **Assert.** The allowance is back to zero, which proves the oracle took exactly `fee`, and `oracle.getRequest(requestId).terms.sponsor == address(this)`.
+8. **Emit** `Sponsored(requestId, poolId, safe, msg.sender, fee)`.
 
-The sponsor always passes empty `oracleData`. `SentinelOracle` ignores it, and the guard accepts any value. Fixing it means a given Safe transaction maps to exactly one request per epoch. If anyone proposes the same message directly first, `SentinelOracle` reverts with `RequestAlreadyExists` and nothing is charged.
+The sponsor always passes empty `oracleData`. `SentinelOracle` ignores it, and the guard accepts any value. Fixing it means a given Safe transaction maps to exactly one request per epoch, so the oracle's `RequestAlreadyExists` check stops it being paid twice in one epoch, whether the first proposal came through the sponsor or directly. Across epochs the contract does not check: a retry after a timeout, a denial, or a signing failure is paid, and a needless re-proposal is left to the relayers each owner named.
 
-If a Safe is a member of two pools that both named the same relayer, for example a Pro user who also created their own pool naming Rhinestone, the relayer names one of them in each request. The duplicate check means the transaction is never paid twice, and the `Sponsored` event records which pool paid.
+If a Safe is a member of two pools that both named the same relayer, for example a Pro user who also created their own pool naming Rhinestone, the relayer names one of them in each request. Within an epoch the transaction can only be paid once, and the `Sponsored` event records which pool paid.
 
 ### Settling refunds
 
@@ -181,7 +181,7 @@ From the oracle's side, every sponsored check was proposed by one address, the s
 - **The outcome proves the refund.** Each refunding path (`finalize`, `resolveDispute`, `timeoutArbitration`, `markOutOfScope`) sends the refund in the same transaction that sets the final state.
 - **The refund is the full fee recorded.** The oracle refunds the request's stored fee (for `resolveDispute`, read before the DAO cut is applied).
 
-Between the refund and `settle`, the money is still counted as in flight, so `sweep` cannot take it. Indexers can join the sponsor's `Sponsored` event with the oracle's `NewRequest`, `RequestTimedOut`, `DisputeResolved`, `ArbitrationTimedOut` and `DisputeOutOfScope` events on the request id.
+The contract keeps one running total, `totalOwed`: every pool balance plus every fee still in flight. A refund credits the pool and leaves `totalOwed` unchanged. A spent fee lowers `totalOwed` when it is settled, so only refunded requests need `settle`; settling a spent fee just tidies the books. Between the refund and `settle`, the money is still counted as owed, so `sweep` cannot take it. Indexers can join the sponsor's `Sponsored` event with the oracle's `NewRequest`, `RequestTimedOut`, `DisputeResolved`, `ArbitrationTimedOut` and `DisputeOutOfScope` events on the request id.
 
 ### Fee changes
 
@@ -202,17 +202,17 @@ Measured with a Foundry test against a fork of Gnosis Chain mainnet, using the r
 | --- | --- |
 | Direct call to `Consensus` by an address holding USDC.e | about 170,000 |
 | Today's live path: a relayer, a module, and a Safe that pays (from mainnet receipts) | about 244,000 |
-| Sponsor, lean version, 21 levels | about 239,000 |
-| Sponsor, lean version, 28 levels | about 244,000 |
-| Sponsor, full version as specified above, 21 levels | about 317,000 |
-| Sponsor, full version, 28 levels | about 323,000 |
+| Sponsor, lean version (chosen), 21 levels | about 239,000 |
+| Sponsor, lean version (chosen), 28 levels | about 244,000 |
+| Sponsor, full version (not chosen), 21 levels | about 317,000 |
+| Sponsor, full version (not chosen), 28 levels | about 323,000 |
 | `settle` for one refunded request, in a batch | about 26,000 |
 
 - Recent Gnosis Chain gas prices were 0.0002 to 0.04 gwei, and the worst daily average in the validator handbook's sample was 3.4 gwei. At 3.4 gwei a sponsored proposal costs about $0.001 in xDAI, under 0.3% of the 0.40 USDC.e fee.
 - Each extra level adds about 700 gas. The contract does not fix the depth, so pools start at 21 levels and move to a deeper tree by publishing its root.
 - Only refunded requests need `settle`. A fee the sentinels spent needs no follow-up.
 
-The lean version differs from the full version in five places, which together save about 78,000 gas:
+The contract is the lean version. It differs from the full version in five places, which together save about 78,000 gas:
 
 | Full version | Lean version |
 | --- | --- |
@@ -236,7 +236,7 @@ The contract's owner is the Safenet Proposer Council, a multisig fixed at deploy
 
 The core switch keeps pools usable if Safenet ever redeploys its core contracts, so no money is stranded. It is also the council's strongest power: a malicious switch could point fees at a contract that charges too much. The protection is the 7-day notice, during which owners can withdraw, plus each pool's optional fee cap. Checks in flight during a switch settle against the oracle recorded for them.
 
-Stray tokens sent to the contract by mistake are swept by a permissionless `sweep()` to the live oracle's `protocolFundsReceiver()`. It sends only `balanceOf(this)` minus every pool balance and every in-flight fee.
+Stray tokens sent to the contract by mistake are swept by a permissionless `sweep()` to the live oracle's `protocolFundsReceiver()`. It sends only `balanceOf(this) - totalOwed`. `applyCore` also sets the old oracle's allowance to zero, so no approval survives a switch.
 
 There is no pause and no upgrade path for the sponsor itself.
 
@@ -260,8 +260,8 @@ There is no pause and no upgrade path for the sponsor itself.
 | A relayer goes rogue or is compromised | The council blocks it in every pool that follows blocks, at once, and owners can remove it from their own list immediately. Daily caps limit the damage until then. |
 | The council pushes a relayer onto pools | Impossible: only a pool's owner can name its relayers. |
 | The council switches to malicious core contracts | The 7-day `DELAY`, cancellable, with compatibility checks. Owners can withdraw during the delay. An optional per-pool `maxFee` bounds each charge. |
-| The same transaction is paid for repeatedly | Fixed empty `oracleData`, so one request per epoch. No new payment while the last request is pending or attested. |
-| Oracle pulls more than expected | The fee is read from the oracle, approved exactly, and reset to 0 after the call, plus a balance-delta assertion. |
+| The same transaction is paid for repeatedly | Fixed empty `oracleData`, so the oracle allows one request per transaction per epoch. Across epochs, only relayers the owner named can propose, and daily caps bound the damage. |
+| Oracle pulls more than expected | The fee is read from the oracle and approved exactly, the oracle's transfer spends it to zero, and `propose` asserts the allowance is zero afterwards. No standing approval exists, even across a core switch. |
 | Mis-derived `requestId` strands a refund | Post-call assertion that `getRequest(requestId).terms.sponsor == address(this)`. |
 | Refund credited twice, or to the wrong pool | `settle` deletes the record before crediting, and credits only the pool recorded at `propose`. |
 | One owner touches another's pool | Every pool function checks `msg.sender == owner`. Only `deposit` is open to anyone, and it can only add money. |
@@ -274,7 +274,7 @@ There is no pause and no upgrade path for the sponsor itself.
 
 Each phase is one PR. Solidity code targets 100% test coverage, per the repository guidelines, and follows the library-with-struct-`T` pattern (`FROSTParticipantMap`). Tests run against the real `Consensus` (with `MockCoordinator`) and the real `SentinelOracle`. The proof-of-concept test is the starting point.
 
-1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with `validUntil`, the zero-address refusal, per-pool relayer lists, `propose`, duplicate checks, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired one-time leaves and recurring leaves with `0`, a Safe in two pools, and fee changes becoming due mid-flight.
+1. **Pools, membership and propose.** `createPool`, `deposit`, `withdraw`, `setRoot`, `setRelayers`, `setLimits`, `transferOwnership`, Merkle verification with `validUntil`, the zero-address refusal, per-pool relayer lists, `propose` in its lean form, exact approval, the post-call assertions, `settle`, `sweep`, and events. Tests follow the scenarios in the visual explainer: every row of the refund table and of the relayer table, single-Safe pools with empty proofs, large trees, root updates invalidating old proofs, expired one-time leaves and recurring leaves with `0`, a Safe in two pools, and fee changes becoming due mid-flight.
 2. **Council.** `blockRelayer`/`unblockRelayer` with the per-pool opt-out, and `scheduleCore`/`cancelCore`/`applyCore` with in-flight requests settling against their recorded oracle, all behind the single `DELAY`.
 3. **Deployment and relayer tooling.** A Forge deploy script in `contracts/script/` taking the core contracts, the council and the delay. The Gnosis Chain address in `docs/configuration.md`. A TypeScript helper in `examples/` that builds a fixed-depth tree of random filler leaves, replaces fillers with members and back, produces proofs, finds a pool, sends `propose`, and batches `settle`.
 4. **Explorer and docs.** Show which pool paid for each proposal and which relayer sent it, using the `Sponsored` event. Add a `docs/fee-sponsorship.md` page for pool owners, relayers, and the council.
@@ -303,5 +303,4 @@ Every question raised during planning is settled:
 - The council can only block relayers and switch the core contracts, both behind one 7-day delay where a delay applies.
 - Revealing which pool paid for a Safe, when the pool is used, is accepted.
 - Pool ownership can be transferred.
-
-One point to confirm: build the lean version (recommended), which matches today's live path at about 239,000 gas per proposal, instead of the full version at about 317,000.
+- The contract is the lean version: about 239,000 gas per proposal at 21 levels, the same as today's live path.
