@@ -124,14 +124,15 @@ Some things the contract cannot check, so owners settle them first: build a fixe
 Each leaf is `keccak256(bytes.concat(keccak256(abi.encode(safe, validUntil))))`, verified with OpenZeppelin's `MerkleProof.verifyCalldata`, which is already vendored in `contracts/lib/openzeppelin-contracts`. Double hashing follows OpenZeppelin's guidance against second-preimage attacks. There is no salt.
 
 - **`validUntil`.** Every leaf has one. `0` means a recurring membership, such as monthly Safe Pro, which lasts until the owner publishes a root without it. A Unix timestamp means a one-time membership, which lapses by itself at that time with no new root.
-- **Fixed slots.** The owner picks the tree's depth up front, for example 20 levels for about a million Safes. A new member replaces the next filler, and a leaving member's slot gets a fresh filler. Nobody else moves, so proofs keep a fixed length and freed slots can be reused.
+- **Fixed slots in pairs.** The owner picks the tree's depth up front (see [Tree size and gas](#tree-size-and-gas)). A new member takes one slot of a free pair, and a leaving member's pair gets two fresh fillers. Nobody else moves, so proofs keep a fixed length and freed pairs can be reused.
+- **Pairing rule.** A member's neighbouring slot always holds a filler, and that filler is new whenever the pair's member changes. A filler whose hash was revealed in an earlier proof is never placed beside a new member.
 - **Filler leaves.** Every empty slot holds the leaf of `(address(0), r)`, where `r` is a random number over the full 64 bits. To an observer a filler looks exactly like a member, so nobody can tell which slots are empty or how many members a pool has. `r` must be random over the full range: a realistic date could be guessed in seconds.
 - **Joining and leaving.** Every change is one new root, published with `setRoot`, however many members change. A new root takes effect immediately, so proofs against the old root stop working at once and relayers refresh them. A failed request charges nothing.
 - **Off-chain tree.** Filling slots on-chain would publish every Safe address, so the tree stays with the owner. The contract stores only the root and checks proofs, so it does not depend on the layout.
 - **Fillers can never pay.** `propose` refuses any transaction whose `safe` is the zero address, so a filler's proof is useless even to a relayer that knows the tree.
 - **Hashing rule.** OpenZeppelin's `MerkleProof` sorts each pair before hashing, so the owner's tree builder must do the same.
 - **Scale.** A proof for a million members is about 20 hashes, and verifying it costs a small, fixed amount of gas.
-- **Privacy.** The root reveals nothing on its own. A used proof reveals the proposing Safe and carries its nearest neighbours' leaf hashes. Fillers among them stay unreadable. A real neighbour with end date `0`, or a guessable date, can be matched by hashing known Safe addresses. Accepted.
+- **Privacy.** A used proof reveals the proposing Safe and its end date. Every other hash in the proof mixes in a random filler, so no other member can be matched, even by hashing every known Safe address, and empty pairs look like members, so a pool's size stays hidden. This holds only while fillers are random over the full 64 bits and never reused beside a new member.
 
 ### Who may spend a pool
 
@@ -186,6 +187,43 @@ Between the refund and `settle`, the money is still counted as in flight, so `sw
 
 The sponsor stores no fee. At every check it reads the live oracle's `fee()`, which Safenet governance changes in two steps with `GOVERNANCE_DELAY` (about 3 days) in between. `fee()` already reports a change that is due but not yet applied, which is exactly what `postRequest` will pull. During the delay, `pendingFee()` shows the coming value, so pool owners can top up. If the fee rises to 0.50, 100 USDC.e covers 200 checks instead of 250. If it falls to 0.30, it covers 333.
 
+### Tree size and gas
+
+Measured with a Foundry test against a fork of Gnosis Chain mainnet, using the real `Consensus`, `FROSTCoordinator`, `SentinelOracle` and USDC.e, with storage cold as in a real transaction. Totals include the 21,000 base cost and calldata, minus the 19,900 gas refunded when the exact approval is spent back to zero. The benchmark is not committed, because it needs a mainnet RPC.
+
+| Members in the pool | Leaves (member plus its filler) | Levels | Proof size | Off-chain tree |
+| --- | --- | --- | --- | --- |
+| 1, a Safe's own pool | 1 | 0 | none | one hash |
+| Up to about 1 million, the realistic Safe Pro size | 2 million | 21 | 672 bytes | about 130 MB |
+| Up to about 134 million, enough for every Safe today (about 70 million) | 268 million | 28 | 896 bytes | about 17 GB |
+| Up to about 2 billion | 4.3 billion | 32 | 1,024 bytes | about 275 GB |
+
+| How the check is proposed | Gas per proposal |
+| --- | --- |
+| Direct call to `Consensus` by an address holding USDC.e | about 170,000 |
+| Today's live path: a relayer, a module, and a Safe that pays (from mainnet receipts) | about 244,000 |
+| Sponsor, lean version, 21 levels | about 239,000 |
+| Sponsor, lean version, 28 levels | about 244,000 |
+| Sponsor, full version as specified above, 21 levels | about 317,000 |
+| Sponsor, full version, 28 levels | about 323,000 |
+| `settle` for one refunded request, in a batch | about 26,000 |
+
+- Recent Gnosis Chain gas prices were 0.0002 to 0.04 gwei, and the worst daily average in the validator handbook's sample was 3.4 gwei. At 3.4 gwei a sponsored proposal costs about $0.001 in xDAI, under 0.3% of the 0.40 USDC.e fee.
+- Each extra level adds about 700 gas. The contract does not fix the depth, so pools start at 21 levels and move to a deeper tree by publishing its root.
+- Only refunded requests need `settle`. A fee the sentinels spent needs no follow-up.
+
+The lean version differs from the full version in five places, which together save about 78,000 gas:
+
+| Full version | Lean version |
+| --- | --- |
+| A record of the last request per `safeTxHash`, refusing to pay again in a later epoch | Dropped. The oracle already refuses duplicates within an epoch, and only relayers the owner named can propose. |
+| A two-slot in-flight record | One slot: `uint64 poolId`, `uint96 fee`, `uint32 core` |
+| A daily counter written on every proposal | Written only when the owner set a daily cap |
+| Two running totals, plus a balance check after the call | One running total, plus a check that the allowance is back to zero |
+| An approval, then a reset to zero | An exact approval, which the oracle's `transferFrom` spends back to zero |
+
+Both keep an exact approval per proposal. A standing approval would save a few thousand more gas, but after a malicious core switch it would let the new oracle drain every pool in one call.
+
 ### Safenet Proposer Council
 
 The contract's owner is the Safenet Proposer Council, a multisig fixed at deployment. It has two powers, and neither can approve a relayer or move a pool's money. Every delay in the contract is the same immutable `DELAY` of 7 days (120,960 blocks at Gnosis Chain's 5-second blocks).
@@ -216,7 +254,7 @@ There is no pause and no upgrade path for the sponsor itself.
 | --- | --- |
 | A stranger drains a pool with junk transactions | Only the Safe itself or a relayer the pool accepts can spend it, and only for Safes with a valid proof. |
 | A non-member is paid for | Every request must carry a proof against the pool's current root. |
-| Member list leaks | Only the root is on-chain. Filler leaves hide which slots are empty. Each used proof reveals the proposing Safe, and real neighbours whose end date is guessable. Accepted. |
+| Member list leaks | Only the root is on-chain. The pairing rule puts a fresh random filler beside every member, so a used proof reveals only the proposing Safe. Fillers hide which slots are empty. |
 | A filler leaf is used to pay | `propose` refuses the zero address, which only fillers use. |
 | A removed member keeps using the pool | A new root invalidates every old proof at once. A one-time member's `validUntil` lapses with no new root. |
 | A relayer goes rogue or is compromised | The council blocks it in every pool that follows blocks, at once, and owners can remove it from their own list immediately. Daily caps limit the damage until then. |
@@ -257,9 +295,13 @@ Every question raised during planning is settled:
 - Every leaf has an end date: `0` for a recurring membership, a Unix timestamp for a one-time membership. Cancelled recurring members are removed in the owner's next root update.
 - Salts are removed. A leaf is the hash of the Safe address and its end date.
 - The tree has a fixed depth and is built off-chain. Empty slots hold random filler leaves for the zero address, which members replace one by one, and the contract refuses the zero address.
+- Every member sits beside its own fresh filler (the pairing rule), so a proof reveals only the proposing Safe.
+- Pools start at 21 levels, enough for about 1 million members, and can move to a deeper tree later.
 - A new root takes effect immediately.
 - Every pool names at least one relayer, and the owner cannot remove the last one.
 - A member Safe on Gnosis Chain may propose for itself, naming in its request a pool it belongs to.
 - The council can only block relayers and switch the core contracts, both behind one 7-day delay where a delay applies.
 - Revealing which pool paid for a Safe, when the pool is used, is accepted.
 - Pool ownership can be transferred.
+
+One point to confirm: build the lean version (recommended), which matches today's live path at about 239,000 gas per proposal, instead of the full version at about 317,000.
