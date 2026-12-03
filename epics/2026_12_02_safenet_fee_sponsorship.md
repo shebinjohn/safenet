@@ -240,6 +240,13 @@ Stray tokens sent to the contract by mistake are swept by a permissionless `swee
 
 There is no pause and no upgrade path for the sponsor itself.
 
+### Open for Safe Labs
+
+Two things Safe Labs needs are outside the contract and stay open whichever design is built.
+
+- **A legal counterparty.** Safe Labs wants a counterparty that takes its deposit. In this design the counterparty is the contract: it holds the USDC.e, pays the oracle for each check, and returns unspent money to the pool owner. No company or legal entity stands on the other side of the deposit, and nobody issues an invoice or signs an agreement for it. If Safe Labs needs one, for accounting, invoicing, tax or a service agreement, it has to be arranged outside the contract, for example with an entity that receives Safe Labs' payment under an agreement and funds the pool on its behalf. The contract works the same either way.
+- **A long-term relayer.** Rhinestone is the relayer in every example, but it may not be viable in the long term. The contract does not depend on Rhinestone: a pool names any relayer and switches at once with `setRelayers`. Safe Labs still needs a relayer that will relay Pro users' transactions, propose their checks with the right proofs, and execute the attested transactions. Because a pool must always name at least one relayer, a second, standby relayer also lets Safe Labs drop the first at any time.
+
 ### Non-goals
 
 - Subscription pricing, per-user quotas, and how relayers are paid.
