@@ -2,7 +2,7 @@
 
 Component: a new periphery contract under `contracts/src/periphery/` (`SafenetFeeSponsor.sol` plus its libraries), relayer tooling in `examples/`, and explorer support. **No change to `Consensus`, `SentinelOracle`, `FROSTCoordinator`, `SafenetGuard`, the validator, or the sentinel.**
 
-Visual explainer, with every usage scenario, the pseudo code, and the open questions: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
+Visual explainer, with every usage scenario, the pseudo code, and the settled decisions: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
 
 ---
 
@@ -63,7 +63,7 @@ A refunded request is therefore exactly `state == TIMED_OUT || (state is RESOLVE
 | Deposits and withdrawals | Anyone can deposit into any pool. Only the pool's owner can withdraw, at any time. |
 | Fee | Read from `SentinelOracle` at every check. No fee setting in the sponsor. |
 | Contract owner | The Safenet Proposer Council, set once at deployment. |
-| Relayers | Each pool's owner names its own relayers. There is no council list, and the council cannot approve relayers. |
+| Relayers | Each pool's owner names its own relayers, always at least one. There is no council list, and the council cannot approve relayers. |
 | Council powers | Block a relayer everywhere (each pool can opt out), and switch to a new `Consensus` and `SentinelOracle`. No power to approve a relayer or move a pool's money. |
 | Delays | One `DELAY` of 7 days, for unblocking a relayer and for switching the core contracts. |
 | Membership end date | Every leaf has one: `0` for a recurring membership such as monthly Safe Pro, a Unix timestamp for a one-time membership. |
@@ -90,6 +90,7 @@ struct Pool {
     address owner;        // the only address that can change it or withdraw
     bytes32 root;         // Merkle root of member leaves
     bool ignoreBlocks;    // opted out of council blocks
+    uint16 relayerCount;  // always at least 1
     uint128 balance;      // USDC.e; checks covered = balance / fee
     uint96 maxFee;        // optional cap per check, 0 = no cap
     uint32 maxPerDay;     // optional, 0 = no limit
@@ -112,7 +113,7 @@ mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named
 | --- | --- |
 | Owner | The caller |
 | Root | Not zero. A pool for one Safe uses that Safe's leaf as its root, and its proofs are empty. |
-| Relayers | The owner's own list: no zero address, at most 50 per call. No council approval exists. An empty list means only member Safes calling from Gnosis Chain can spend the pool. |
+| Relayers | At least one, no zero address, at most 50 per call. No council approval exists. `setRelayers` reverts if it would remove the last one. |
 | `maxFee`, if set | At least today's `fee()`, or the pool could never pay |
 | Events | `PoolCreated` and `RootSet` carry the pool id, owner, root and relayers, so relayers can find pools |
 
@@ -130,7 +131,7 @@ Each leaf is `keccak256(bytes.concat(keccak256(abi.encode(safe, salt, validUntil
 
 ### Who may spend a pool
 
-Each pool's owner names its own relayers. Wallets can pre-fill a relayer for their users, the way Safe{Wallet} would pre-fill Rhinestone.
+Each pool's owner names its own relayers, always at least one. A member Safe on Gnosis Chain can also propose for itself, naming in its request a pool it belongs to and attaching its proof. Wallets can pre-fill a relayer for their users, the way Safe{Wallet} would pre-fill Rhinestone.
 
 | Who sends the request | Pool follows council blocks (default) | Pool opted out of council blocks |
 | --- | --- | --- |
@@ -245,9 +246,14 @@ Each phase is one PR. Solidity code targets 100% test coverage, per the reposito
 
 ---
 
-## Open questions
+## Settled decisions
 
-Settled: every leaf has a salt and an end date (`0` recurring, timestamp one-time), new roots take effect immediately, the council only blocks relayers, a member Safe may propose for itself, one 7-day delay, the pool link revealed on use is accepted, and pool ownership is transferable.
+Every question raised during planning is settled:
 
-1. **May a pool name no relayers?** Then only member Safes calling from Gnosis Chain could spend it. Recommended: allow it, and have wallets always pre-fill a relayer.
-2. **Recurring members with end date `0`.** They stay covered until the owner publishes a root without them, so a missed root update keeps paying for a cancelled member. Recommended: keep `0` for recurring, as decided, and remove cancelled members in the next root update.
+- Every leaf has a salt and an end date: `0` for a recurring membership, a Unix timestamp for a one-time membership. Cancelled recurring members are removed in the owner's next root update.
+- A new root takes effect immediately.
+- Every pool names at least one relayer, and the owner cannot remove the last one.
+- A member Safe on Gnosis Chain may propose for itself, naming in its request a pool it belongs to.
+- The council can only block relayers and switch the core contracts, both behind one 7-day delay where a delay applies.
+- Revealing which pool paid for a Safe, when the pool is used, is accepted.
+- Pool ownership can be transferred.
