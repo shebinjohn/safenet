@@ -240,6 +240,24 @@ Stray tokens sent to the contract by mistake are swept by a permissionless `swee
 
 There is no pause and no upgrade path for the sponsor itself.
 
+### If a relayer goes rogue
+
+A relayer a pool named can spend that pool on its members' Safes. If it goes rogue or its key leaks, it can propose junk transactions for members it holds proofs for, and each one costs the full fee. It cannot withdraw anything or touch another pool.
+
+A Gnosis Chain block holds 17 million gas, which fits about 70 proposals. At 0.40 USDC.e each, a rogue relayer could burn about 28 USDC.e every 5-second block, so a 100 USDC.e pool would be empty in about 20 seconds. Reacting stops further damage, but the pool's balance and caps decide how much can be lost first.
+
+The first version contains it with what is already planned: the council blocks the relayer everywhere, the owner removes it from the pool's list, and the optional daily cap and fee cap bound spending in advance. A pause switch and a per-relayer spending allowance were considered and rejected: a pause does no more than removing or blocking the relayer, and an allowance adds too much to the contract.
+
+Recommendations for pool owners:
+
+- **Name a standby relayer.** A pool must always name at least one, so a second one is what lets the owner drop a rogue relayer at once.
+- **Keep the balance moderate.** The balance is the most a rogue relayer can burn. Top up often in smaller amounts.
+- **Set a daily cap** a little above normal daily use.
+- **Watch the pool.** Alert on unusual numbers of `Sponsored` events, and on proposals for Safes the owner never passed to its relayer.
+- **Leave council blocks on** unless the owner runs its own monitoring.
+
+**Possible extension: owner authorization.** Not part of the first version, and documented as a way to remove this risk later. The pool owner's service would sign the pool id, the Safe transaction hash and the current epoch, and `propose` would refuse any request without a valid signature from the key the owner set. A signature is only valid in its epoch, and the oracle already refuses a second request for the same transaction within an epoch, so there is no replay and no extra storage. Spam would then need the owner's key, and the relayer would become a carrier that the owner could replace or multiply freely. A pool whose owner signs every transaction might not need a member tree at all. The costs are an online signing service with a well-protected key, a new signature when a request misses its epoch, and roughly 6,000 more gas per proposal (an estimate).
+
 ### Open for Safe Labs
 
 Two things Safe Labs needs are outside the contract and stay open whichever design is built.
@@ -311,3 +329,4 @@ Every question raised during planning is settled:
 - Revealing which pool paid for a Safe, when the pool is used, is accepted.
 - Pool ownership can be transferred.
 - The contract is the lean version: about 239,000 gas per proposal at 21 levels, the same as today's live path.
+- Rogue relayers are contained by the council block and by owners removing them. No pause switch and no per-relayer allowance. Owner authorization is documented as a possible later extension.
