@@ -53,7 +53,7 @@ FEE_TOKEN.safeTransferFrom(sponsor, address(this), currentFee);
 So today a proposer must hold USDC.e on Gnosis Chain, approve the oracle, and pay xDAI gas for every transaction of every Safe on every chain. This epic moves that cost into **pools** held by a new contract:
 
 - **Anyone can create a pool**, fund it with USDC.e, and publish a **Merkle root** of the Safe addresses it pays for. No member list is ever stored on-chain.
-- **A subscription is a pool.** Safe Labs creates pool 1 for Safe Pro, keeps the member tree off-chain, and publishes only its root. For each Pro user's transaction it hands Rhinestone the transaction and that user's proof. How many checks each user gets, and how Rhinestone is paid, stays between Safe Labs and Rhinestone.
+- **A subscription is a pool.** Safe Labs creates its own pool for Safe Pro, keeps the member tree off-chain, and publishes only its root. For each Pro user's transaction it hands Rhinestone the transaction and that user's proof. How many checks each user gets, and how Rhinestone is paid, stays between Safe Labs and Rhinestone.
 - **A top-up is a pool too.** A pool whose root is one Safe, or a few Safes, is a pay-as-you-go top-up. Safe{Wallet} can create one for a user from a payment bridged from any chain, as described in [Pay as you go with Safe{Wallet}](#pay-as-you-go-with-safewallet). Anyone can deposit into any pool, which is how gifts work.
 - **The relayer always names the pool** and attaches the Safe's proof. The contract never chooses a pool and never falls back to another.
 - **Each check costs the oracle's fee at that moment**, read from `SentinelOracle.fee()`. No checks are counted on-chain.
