@@ -2,7 +2,7 @@
 
 Component: a new periphery contract under `contracts/src/periphery/` (`SafenetFeeSponsor.sol` plus its libraries), relayer tooling in `examples/`, and explorer support. **No change to `Consensus`, `SentinelOracle`, `FROSTCoordinator`, `SafenetGuard`, the validator, or the sentinel.**
 
-Visual explainer, with every usage scenario, the pseudo code, the gas measurements, and the settled decisions: [Safenet Fee Sponsorship](https://claude.ai/artifact/FaWnKnMcpmBYPB3MrvXNxE).
+Visual explainer, with every usage scenario, the pseudo code, the gas measurements, and the settled decisions: [Safenet Fee Sponsorship](https://claude.ai/artifact/T6CuLBHdhosBbKu5yS7SNL).
 
 ---
 
@@ -150,7 +150,7 @@ mapping(uint256 poolId => mapping(address relayer => bool)) relayers;   // named
 | `maxFee`, if set | At least today's `fee()`, or the pool could never pay |
 | Events | `PoolCreated` and `RootSet` carry the pool id, owner, root and relayers, so relayers can find pools |
 
-Some things the contract cannot check, so owners settle them first: build a fixed-depth tree with a filler leaf in every slot, and replace one filler per Safe with that Safe's leaf; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer; and call `canPay` before the first real transaction.
+Some things the contract cannot check, so owners settle them first: build a fixed-depth tree with a filler leaf in every slot, and put each Safe in one slot of a free pair, beside a fresh filler; take the relayer's address from a source it publishes, and agree that it will serve the pool; share proofs with that relayer; and call `canPay` before the first real transaction.
 
 ### Membership as a Merkle root
 
@@ -388,7 +388,7 @@ Every question raised during planning is settled:
 - The wallet tells every user that once the guard is enabled, covered transactions need a check. A guarded Safe can top up from itself, with that check paid from the balance, or from any other address.
 - Every leaf has an end date: `0` for a recurring membership, a Unix timestamp for a one-time membership. Cancelled recurring members are removed in the owner's next root update.
 - Salts are removed. A leaf is the hash of the Safe address and its end date.
-- The tree has a fixed depth and is built off-chain. Empty slots hold random filler leaves for the zero address, which members replace one by one, and the contract refuses the zero address.
+- The tree has a fixed depth and is built off-chain. Empty slots hold random filler leaves for the zero address, each member takes one slot of a free pair, and the contract refuses the zero address.
 - Every member sits beside its own fresh filler (the pairing rule), so a proof reveals only the proposing Safe.
 - Pools start at 21 levels, enough for about 1 million members, and can move to a deeper tree later.
 - A new root takes effect immediately.
