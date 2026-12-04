@@ -6,6 +6,38 @@ Visual explainer, with every usage scenario, the pseudo code, the gas measuremen
 
 ---
 
+## The problem
+
+Every Safenet check costs `0.40` USDC.e, and the oracle takes it from whoever proposes the transaction. The payer and the proposer are always the same account.
+
+- **A relayer must hold the money.** Safe Labs cannot let a relayer propose without giving it funds, or routing every check through Safe Labs' own Safe, as it does today.
+- **No way to pay for some Safes only.** Nothing lets Safe Labs cover only Safe Pro members, or lets a user prepay for their own Safe.
+- **Billing per check.** Every check is a separate payment from Safe Labs' Safe, and every refund comes back separately, so each one has to be accounted for.
+
+## Pros and cons
+
+**Pros**
+
+1. **Fewer payments to account for.** Safe Labs records deposits and withdrawals, plus an on-chain log (`Sponsored` events) of each check's spend.
+2. **No core changes.** Safenet's contracts and services stay as they are.
+3. **Relayers hold no USDC.e.** Switching relayers moves no funds.
+4. **Pay as you go becomes possible.** Safe Labs takes its margin at top-up.
+5. **Refunds come back on their own** to the pool that paid.
+6. **Members stay private.** A pool publishes only a Merkle root.
+7. **Same gas as today.** About 239,000 per proposal, against about 244,000 on today's relayed path.
+
+**Cons**
+
+1. **Top-ups.** Safe Labs keeps USDC.e on Gnosis Chain and refills the pool, as today. A daily cap allows a larger balance and fewer top-ups.
+2. **Member roots.** Joining or leaving Safe Pro needs a new root, though many changes fit in one. Each root changes every proof, so the relayer needs a proof service.
+3. **No counterparty.** Nobody invoices or signs an agreement. Invoices and tax records are arranged outside the contract.
+4. **Per-check pricing.** Safe Pro spend varies with usage. Fee changes come with about 3 days' notice, and the event log shows the exact spend.
+5. **A new contract** to build, verify formally, audit and maintain. Safe Labs' deposit sits in it.
+6. **Off-chain services** to run: the tree builder, the proof service, refund settlement and monitoring.
+7. **Relayer trust.** A relayer can spend up to the pool's balance and daily cap. The council can block it and the owner can replace it.
+
+Two points stay open for Safe Labs, whichever design is built: a legal counterparty and a long-term relayer. See [Open for Safe Labs](#open-for-safe-labs).
+
 ## Overview
 
 Every Safe transaction proposed to Safenet costs the proposer the `SentinelOracle` request fee: `0.40` USDC.e on Gnosis Chain today, governed and delay-gated (`scheduleFee`/`applyFee`). The fee is paid by whoever sends `Consensus.proposeTransaction`:
